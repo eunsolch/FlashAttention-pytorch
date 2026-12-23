@@ -27,11 +27,12 @@ def test_experimental_triton_backward_through_lse(causal):
 
 
 @CAUSAL
+@pytest.mark.parametrize("variant", ["fa1", "fa2", "fa3"])
 @pytest.mark.parametrize("dtype", DTYPES, ids=str)
 @pytest.mark.parametrize("backend", ["torch", pytest.param("aten", marks=needs_extension)])
-def test_block_wise_backends(backend, dtype, causal):
+def test_block_wise_backends(backend, dtype, variant, causal):
     q, k, v = make_qkv((1, 2, 300, 32), dtype=dtype, device=DEVICE)
-    o, lse, info = flash_attention(q, k, v, causal=causal, backend=backend, return_info=True)
+    o, lse, info = flash_attention(q, k, v, variant=variant, causal=causal, backend=backend, return_info=True)
     expected_o, expected_lse = reference_forward(q, k, v, causal=causal)
     assert info.backend == backend and o.device == q.device
     assert_output_close(o, expected_o, dtype)
@@ -39,11 +40,12 @@ def test_block_wise_backends(backend, dtype, causal):
 
 
 @CAUSAL
+@pytest.mark.parametrize("variant", ["fa1", "fa2", "fa3"])
 @pytest.mark.parametrize("backend", ["torch", pytest.param("aten", marks=needs_extension)])
-def test_block_wise_gradients(backend, causal):
+def test_block_wise_gradients(backend, variant, causal):
     q, k, v = (t.requires_grad_() for t in make_qkv((2, 300, 32), device=DEVICE))
     do = make_qkv((2, 300, 32), device=DEVICE, seed=1)[0]
-    o, _ = flash_attention(q, k, v, causal=causal, backend=backend)
+    o, _ = flash_attention(q, k, v, variant=variant, causal=causal, backend=backend)
     (o * do).sum().backward()
     for leaf, want in zip((q, k, v), reference_gradients(q, k, v, do, causal=causal)):
         assert_gradient_close(leaf.grad, want, torch.float32)

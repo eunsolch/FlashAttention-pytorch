@@ -3,8 +3,11 @@
     python -m benchmarks.microbench --out results/micro
 
 - product: ``q @ k.T`` alone, for the baseline tile and every candidate, against
-  ``torch.matmul``, which uses the GPU's tensor cores.
-- load: the same reads of ``k`` without any arithmetic.
+  ``torch.matmul``. That also writes the whole score matrix, which the Triton kernel never
+  does, so its rate is a lower bound for the product by itself.
+- load: the reads the product kernel makes from GPU memory, without the multiplication, at
+  the largest benchmark size, where the keys do not fit in the GPU's cache. The rate counts
+  the bytes the kernel asks for.
 - launch: attention over 16 tokens, where almost nothing is computed.
 """
 from __future__ import annotations
@@ -23,6 +26,7 @@ from . import bench_utils as bu
 from .tune import uses_tensor_cores
 
 SEQ_LEN, HEADS = 2048, 4
+LOAD_SEQ_LEN, LOAD_BATCH = 4096, 4
 
 
 def timed(name, jobs, log, work=None) -> list[dict]:
@@ -44,6 +48,14 @@ def timed(name, jobs, log, work=None) -> list[dict]:
     return rows
 
 
+def bytes_read(spec, batch, n, head_dim) -> int:
+    """What the kernel reads in float16: all keys per query tile, and the queries again if chunked."""
+    query_tiles, key_tiles = -(-n // spec.br), -(-n // spec.bc)
+    keys = query_tiles * n * head_dim
+    queries = key_tiles * n * head_dim if spec.chunk else n * head_dim
+    return 2 * batch * (keys + queries)
+
+
 @torch.inference_mode()
 def microbench(log=print) -> list[dict]:
     from .micro_kernels import score_sums
@@ -59,9 +71,16 @@ def microbench(log=print) -> list[dict]:
         jobs = {name: bu.Job(lambda spec=spec: score_sums(q, k, spec, multiply=True)) for name, spec in specs.items()}
         jobs["torch.matmul"] = bu.Job(lambda: q @ k.transpose(1, 2))
         rows += timed(f"product d={head_dim}", jobs, log, {name: (flops, "GFLOP/s") for name in jobs})
-        reads = {name: -(-SEQ_LEN // spec.br) * SEQ_LEN * head_dim * 2 * HEADS for name, spec in specs.items()}
-        jobs = {name: bu.Job(lambda spec=spec: score_sums(q, k, spec, multiply=False)) for name, spec in specs.items()}
-        rows += timed(f"load d={head_dim}", jobs, log, {name: (n, "GB/s") for name, n in reads.items()})
+        del q, k
+        big = bu.make_inputs(bu.Config(LOAD_SEQ_LEN, head_dim, LOAD_BATCH, HEADS, "fp16", False), "cuda")
+        bq, bk = (t.flatten(0, 1) for t in big[:2])
+        jobs = {
+            name: bu.Job(lambda spec=spec: score_sums(bq, bk, spec, multiply=False)) for name, spec in specs.items()
+        }
+        work = {name: (bytes_read(spec, *bk.shape), "GB/s") for name, spec in specs.items()}
+        rows += timed(f"load d={head_dim}", jobs, log, work)
+        log(f"{'':14s} keys: {bk.numel() * 2 / 2**20:.0f} MiB")
+        del big, bq, bk
     config = bu.Config(16, 64, 1, HEADS, "fp16", False)
     inputs = bu.make_inputs(config, "cuda")
     jobs = {"PyTorch SDPA": bu.Job(lambda: F.scaled_dot_product_attention(*inputs))}

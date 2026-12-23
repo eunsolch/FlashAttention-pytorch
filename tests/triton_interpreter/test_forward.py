@@ -86,5 +86,7 @@ def test_widening_and_chunking_do_not_change_float32_results(causal):
     """For float32 inputs both options only reorganise the same multiply-adds."""
     q, k, v = make_qkv((1, 65, 64))
     plain, _ = flash_attention(q, k, v, causal=causal, tile=TileSpec(32, 32, 4), backend=RUN["backend"])
-    chunked, _ = flash_attention(q, k, v, causal=causal, tile=TileSpec(32, 32, 4, chunk=8, widen=True), backend=RUN["backend"])
+    spec = TileSpec(32, 32, 4, chunk=8, widen=True)
+    chunked, _, info = flash_attention(q, k, v, causal=causal, tile=spec, backend=RUN["backend"], return_info=True)
+    assert (info.num_warps, info.chunk, info.widen) == (4, 8, True)
     torch.testing.assert_close(chunked, plain, rtol=1e-5, atol=1e-5)

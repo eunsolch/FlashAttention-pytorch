@@ -114,7 +114,7 @@ def candidates():
 
 
 @CAUSAL
-@DTYPE
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16], ids=str)  # what the tuner uses
 @pytest.mark.parametrize("head_dim,spec", candidates())
 def test_tuning_candidates_are_correct(head_dim, spec, dtype, causal):
     for seq_len in (33, 129, 300):

@@ -38,9 +38,17 @@ def compile_kernel(kernel, capability, pointers, scalars, constexprs, num_warps)
 
     signature = {**pointers, **scalars, **{name: "constexpr" for name in constexprs}}
     assert set(signature) == set(kernel.arg_names)
-    # The argument was called "constants" up to Triton 3.2, which one diagnostic still uses.
-    name = "constexprs" if "constexprs" in inspect.signature(ASTSource).parameters else "constants"
-    source = ASTSource(fn=kernel, signature=signature, **{name: constexprs})
+    # A launch also tells the compiler which pointers and integers are multiples of 16, which
+    # is true for PyTorch allocations and for the benchmark's sequence lengths. It changes
+    # the generated code, so the report has to do the same.
+    aligned = [i for i, name in enumerate(kernel.arg_names) if name in pointers or scalars.get(name) == "i32"]
+    if "constexprs" in inspect.signature(ASTSource).parameters:
+        extra = {"constexprs": constexprs, "attrs": {(i,): [["tt.divisibility", 16]] for i in aligned}}
+    else:  # Triton 3.2, which one diagnostic still uses
+        from triton.backends.compiler import AttrsDescriptor
+
+        extra = {"constants": constexprs, "attrs": AttrsDescriptor.from_hints({i: 16 for i in aligned})}
+    source = ASTSource(fn=kernel, signature=signature, **extra)
     return triton.compile(source, target=GPUTarget("cuda", capability, 32), options={"num_warps": num_warps})
 
 
@@ -119,7 +127,8 @@ def ptxas_resources(ptx: str, capability: int) -> dict:
 
     return {
         "registers": number(r"[Uu]sed (\d+) (?:registers|gprs)"),
-        "spill_bytes": number(r"(\d+) bytes spill stores") + number(r"(\d+) bytes spill loads"),
+        "spill_store_bytes": number(r"(\d+) bytes spill stores"),
+        "spill_load_bytes": number(r"(\d+) bytes spill loads"),
     }
 
 
@@ -149,14 +158,26 @@ def analyze(head_dim: int, spec: TileSpec, capability: int, dtype="fp16", causal
         ),
     }
     work = 2 * spec.br * spec.bc * head_dim
-    row["shared_bytes_per_fma"] = counts["ld_shared_bytes"] * threads / work
+    # Tensor-core operands are loaded in another form, which this count does not cover.
+    row["shared_bytes_per_fma"] = None if counts["mma"] else counts["ld_shared_bytes"] * threads / work
     row["global_bytes_per_fma"] = counts["ld_global_bytes"] * threads / work
     return row
 
 
+# Settings that were considered and dropped: fewer warps, or a taller tile, on their own.
+REJECTED_TILES = {
+    64: [TileSpec(64, 64, 4), TileSpec(64, 64, 2), TileSpec(64, 64, 1), TileSpec(128, 32, 8), TileSpec(128, 16, 4)],
+    128: [TileSpec(32, 32, 4), TileSpec(32, 32, 2), TileSpec(64, 32, 8), TileSpec(64, 32, 4)],
+}
+TILE_SETS = {
+    "candidates": CANDIDATE_TILES,
+    "rejected": REJECTED_TILES,
+    "baseline": {head_dim: [] for head_dim in BASELINE_TILES},
+}
+
 COLUMNS = {
     "head_dim": "Head dim", "tile": "Tile", "shared_kib": "Shared KiB", "registers": "Registers",
-    "spill_bytes": "Spill bytes", "blocks_per_sm": "Blocks per SM", "shared_bytes_per_fma": "Shared B/FMA",
+    "spill_store_bytes": "Spill stores (bytes)", "spill_load_bytes": "Spill loads (bytes)", "blocks_per_sm": "Blocks per SM", "shared_bytes_per_fma": "Shared B/FMA",
     "global_bytes_per_fma": "Global B/FMA", "mma": "Tensor-core instructions",
 }
 
@@ -169,7 +190,7 @@ def write_report(rows: list[dict], out: Path, stem: str, title: str) -> None:
         writer.writerows(rows)
 
     def cell(value):
-        return f"{value:.3g}" if isinstance(value, float) else str(value)
+        return "n/a" if value is None else f"{value:.3g}" if isinstance(value, float) else str(value)
 
     lines = [title, "", "| " + " | ".join(COLUMNS.values()) + " |", "|" + "---|" * len(COLUMNS)]
     lines += ["| " + " | ".join(cell(row[c]) for c in COLUMNS) + " |" for row in rows]
@@ -182,18 +203,20 @@ def main(argv=None) -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--capability", type=int, choices=list(SHARED_MEMORY), default=75)
+    parser.add_argument("--tiles", choices=list(TILE_SETS), default="candidates", help="what to list after the baseline")
     args = parser.parse_args(argv)
     rows = []
-    for head_dim, candidates in CANDIDATE_TILES.items():
-        for spec in [BASELINE_TILES[head_dim], *candidates]:
+    for head_dim, others in TILE_SETS[args.tiles].items():
+        for spec in [BASELINE_TILES[head_dim], *others]:
             rows.append(analyze(head_dim, spec, args.capability))
             print(rows[-1], flush=True)
     title = (
         f"Forward kernel, float16, sm_{args.capability}, compiled by Triton {triton.__version__}. "
         "Per thread and key tile. Properties of the generated code, not timings. "
+        "Compiled as a launch would, for lengths that are a multiple of 16. "
         "The first row for each head dimension is the measured baseline."
     )
-    write_report(rows, args.out, f"compile_sm{args.capability}_triton{triton.__version__}", title)
+    write_report(rows, args.out, f"compile_sm{args.capability}_triton{triton.__version__}_{args.tiles}", title)
 
 
 if __name__ == "__main__":

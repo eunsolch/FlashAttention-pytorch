@@ -157,7 +157,5 @@ def flash_attention(
         bc=spec.bc,
         precision="simulated-e4m3" if fp8 else "native",
         fallback_reason=reason,
-        num_warps=spec.num_warps,
-        chunk=spec.chunk,
-        widen=spec.widen,
+        **(dict(num_warps=spec.num_warps, chunk=spec.chunk, widen=spec.widen) if family == "triton" else {}),
     )

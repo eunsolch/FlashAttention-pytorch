@@ -49,7 +49,7 @@ def triton_spec(br: int, bc: int, head_dim: int) -> TileSpec:
 BASELINE_TILES = {64: TileSpec(64, 64, 8), 128: TileSpec(32, 32, 8)}
 
 # Settings worth timing where Triton has no tensor-core path, chosen from the compiler
-# report in docs/performance: none spills registers, and most let several blocks share one
+# tables in docs/performance: none spills registers, and most let several blocks share one
 # SM. None of them is a default until a GPU run shows that it is faster.
 CANDIDATE_TILES = {
     64: [

@@ -253,8 +253,10 @@ def test_tile_spec_sets_warps_and_options():
     from flashattention_lab.common.spec import TileSpec
 
     q = torch.zeros(1, 16, 32)
-    info = flash_attention(q, q, q, tile=TileSpec(8, 4, 2), return_info=True)[2]
-    assert (info.br, info.bc, info.num_warps) == (8, 4, 2)
+    info = flash_attention(q, q, q, tile=TileSpec(8, 4, 2, chunk=8, widen=True), return_info=True)[2]
+    assert (info.backend, info.br, info.bc) == ("torch", 8, 4)
+    # The PyTorch loop has no such options, so it must not claim to have used them.
+    assert (info.num_warps, info.chunk, info.widen) == (0, 0, False)
 
 
 @pytest.mark.parametrize(

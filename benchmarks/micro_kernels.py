@@ -12,7 +12,8 @@ def score_sums_kernel(
 ):
     """The first product of attention without the softmax: OUT[i] = sum over j of q_i . k_j.
 
-    With MULTIPLY off it only reads the keys, which gives the cost of the memory traffic.
+    With MULTIPLY off it makes the same reads from GPU memory, including the repeated reads
+    of the queries when CHUNK is set, but only adds the values up.
     """
     rows = tl.program_id(1) * BR + tl.arange(0, BR)
     first_row = tl.program_id(0).to(tl.int64) * n_ctx
@@ -29,7 +30,11 @@ def score_sums_kernel(
     for j in range(0, tl.cdiv(n_ctx, BC)):
         cols = j * BC + tl.arange(0, BC)
         col_exists = cols < n_ctx
-        scores = tl.zeros([BR, BC], tl.float32)
+        if MULTIPLY:
+            scores = tl.zeros([BR, BC], tl.float32)
+        else:  # kept per thread, so that threads synchronise once per key tile
+            k_sum = tl.zeros([BC, WIDTH], tl.float32)
+            q_sum = tl.zeros([BR, WIDTH], tl.float32)
         for c in range(0, HEAD_DIM // WIDTH):
             channels = c * WIDTH + tl.arange(0, WIDTH)
             k = tl.load(
@@ -37,18 +42,24 @@ def score_sums_kernel(
             )
             if WIDEN:
                 k = k.to(tl.float32)
+            if CHUNK:
+                q = tl.load(
+                    Q + first + rows[:, None] * HEAD_DIM + channels[None, :], mask=row_exists[:, None], other=0.0
+                )
+                if WIDEN:
+                    q = q.to(tl.float32)
             if MULTIPLY:
-                if CHUNK:
-                    q = tl.load(
-                        Q + first + rows[:, None] * HEAD_DIM + channels[None, :], mask=row_exists[:, None], other=0.0
-                    )
-                    if WIDEN:
-                        q = q.to(tl.float32)
                 scores = tl.dot(q, tl.trans(k), acc=scores, input_precision="ieee")
             else:
-                total += tl.sum(tl.sum(k.to(tl.float32), axis=1), axis=0)
+                k_sum += k.to(tl.float32)
+                if CHUNK:
+                    q_sum += q.to(tl.float32)
         if MULTIPLY:
             total += tl.sum(scores, axis=1)
+        else:
+            total += tl.sum(tl.sum(k_sum, axis=1), axis=0)
+            if CHUNK:
+                total += tl.sum(q_sum, axis=1)
     tl.store(OUT + first_row + rows, total, mask=row_exists)
 
 
