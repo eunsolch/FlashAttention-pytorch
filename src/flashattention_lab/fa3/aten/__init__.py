@@ -1,1 +1,1 @@
-"""CUDA extension bindings for FlashAttention-3."""
+"""C++/ATen extension backend for FlashAttention-3."""
