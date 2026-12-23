@@ -129,9 +129,9 @@ def test_baseline_and_optimized_share_a_colour_but_not_a_line_style():
     assert styles["fa1_triton_baseline"].dashed and not styles["fa1_triton_opt"].dashed
 
 
-def record(method, seq_len, median, *, gpu="Test GPU", status="ok", batch=1, dtype="fp16"):
+def record(method, seq_len, median, *, gpu="Test GPU", status="ok", batch=1, dtype="fp16", group="1"):
     config = bu.Config(seq_len=seq_len, head_dim=64, batch=batch, heads=4, dtype=dtype, causal=False)
-    row = {**config.as_dict(), "method": method, "status": status, "message": "", "gpu": gpu, "key": f"{method}{config}"}
+    row = {**config.as_dict(), "method": method, "status": status, "message": "", "gpu": gpu, "key": f"{method}{config}", "group": group}
     if status == "ok":
         row |= dict(median_ms=median, p25_ms=median, p75_ms=median, incremental_bytes=1 << 20, max_abs_error=0.0, relative_error=0.0, ran_as="x")
     return row
@@ -152,6 +152,90 @@ def test_comparison_puts_both_versions_next_to_pytorch(tmp_path):
     assert "| 10.000 | 4.000 | 2.50x | 1.000 | 4.0x slower | 2.000 |" in row
     assert "incorrect" in next(line for line in lines if "n=128" in line)
     assert any("Median speed-up" in line and "2.50x" in line for line in lines)
+
+
+def test_comparison_ignores_pairs_that_were_not_sampled_together(tmp_path):
+    data = [record("fa1_triton_baseline", 512, 10.0), record("fa1_triton_opt", 512, 4.0, group="2"), record("sdpa", 512, 1.0)]
+    data += [record("fa1_triton_baseline", 2048, 10.0), record("fa1_triton_opt", 2048, 5.0)]
+    bu.write_comparison(data, tmp_path / "comparison.md")
+    text = (tmp_path / "comparison.md").read_text()
+    assert "2.50x" not in text and "slower" not in text
+    assert "2.00x, from 1 of 1 configurations" in text
+
+
+def test_optimized_kernel_that_needs_more_memory_is_stopped_and_named_as_such(tmp_path, monkeypatch):
+    """A memory regression is not a wrong result, and the measurement is kept."""
+    fake_method(monkeypatch, "fa1_triton_baseline", bu.METHODS["explicit"].prepare(TINY[0], "cpu"))
+    fake_method(monkeypatch, "fa1_triton_opt", bu.METHODS["explicit"].prepare(TINY[0], "cpu"))
+    order = []
+
+    def memory(call, device):
+        order.append(len(order))
+        return {"peak_bytes": 0, "incremental_bytes": 2**20 * (8 if len(order) % 2 else 10)}
+
+    monkeypatch.setattr(bu, "measure_memory", memory)
+    methods = ["fa1_triton_baseline", "fa1_triton_opt"]
+    run_tiny(tmp_path, methods, configs=[TINY[0], TINY[2]])
+    found = {(r["method"], r["seq_len"]): r for r in rows(tmp_path)}
+    first = found["fa1_triton_opt", 16]
+    assert first["status"] == "memory" and "2.00 MiB more" in first["message"] and first["median_ms"] > 0
+    assert found["fa1_triton_opt", 40]["status"] == "skipped"
+    assert run_tiny(tmp_path, methods, configs=[TINY[0], TINY[2]]) == 0  # still stopped after a resume
+
+
+def test_unchecked_memory_is_said_so(tmp_path, monkeypatch):
+    fake_method(monkeypatch, "fa1_triton_opt", bu.METHODS["explicit"].prepare(TINY[0], "cpu"))
+    run_tiny(tmp_path, ["fa1_triton_opt"], configs=TINY[:1])
+    assert "memory not compared" in rows(tmp_path)[0]["message"]
+
+
+def test_explicit_attention_is_measured_first_so_its_mask_is_not_counted_for_others(tmp_path, monkeypatch):
+    import gc
+    import weakref
+
+    masks, alive = [], []
+    prepare = bu.METHODS["explicit"].prepare
+
+    def tracked(config, device):
+        fn = prepare(config, device)
+        masks.extend(weakref.ref(c.cell_contents) for c in fn.__closure__ if isinstance(c.cell_contents, torch.Tensor))
+        return fn
+
+    monkeypatch.setitem(bu.METHODS, "explicit", bu.Method("Explicit PyTorch", tracked, strict=False))
+
+    def memory(call, device):
+        gc.collect()
+        alive.append(any(ref() is not None for ref in masks))
+        return {"peak_bytes": None, "incremental_bytes": None}
+
+    monkeypatch.setattr(bu, "measure_memory", memory)
+    run_tiny(tmp_path, ["sdpa", "explicit", "fa1_torch"], configs=[TINY[1]])  # causal, so there is a mask
+    assert masks and alive == [True, False, False]
+
+
+def test_a_finished_row_survives_a_rerun_that_excludes_its_method(tmp_path):
+    run_tiny(tmp_path, ["fa1_torch"], configs=TINY[:1])
+    run_tiny(tmp_path, ["fa1_torch", "explicit"], configs=TINY[:1], excluded={"fa1_torch": "excluded this time"})
+    assert {r["method"]: r["status"] for r in rows(tmp_path)} == {"fa1_torch": "ok", "explicit": "ok"}
+
+
+def test_a_fatal_error_while_sampling_names_the_first_method_that_failed(tmp_path, monkeypatch):
+    calls = {"n": 0}
+
+    def breaks_the_gpu(q, k, v, causal, scale):
+        calls["n"] += 1
+        if calls["n"] > 6:
+            raise RuntimeError("illegal memory access")
+        return bu.METHODS["explicit"].prepare(TINY[0], "cpu")(q, k, v, causal, scale)
+
+    def release(device):
+        if calls["n"] > 6:
+            raise RuntimeError("CUDA context is broken")
+
+    fake_method(monkeypatch, "culprit", breaks_the_gpu)
+    monkeypatch.setattr(run, "release", release)
+    with pytest.raises(RuntimeError, match="after running culprit on"):
+        run_tiny(tmp_path, ["explicit", "culprit", "sdpa"], configs=TINY[:1])
 
 
 def test_diagnostic_matrix_is_small():
@@ -243,6 +327,7 @@ def test_one_failing_method_does_not_stop_the_others():
     jobs = {"good": bu.Job(call=lambda: None), "bad": bu.Job(call=fails_later)}
     results, failures = bu.measure_interleaved(jobs, "cpu", warmup=1, samples=5, max_seconds=5.0, min_sample_ms=0.0)
     assert set(results) == {"good"} and isinstance(failures["bad"], torch.OutOfMemoryError)
+    assert failures["bad"].__traceback__ is None  # it would keep the failed call's tensors alive
 
 
 def test_forced_sdpa_kernel_is_selected_outside_the_timed_region(monkeypatch):

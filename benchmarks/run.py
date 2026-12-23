@@ -26,8 +26,11 @@ from flashattention_lab.env import collect_environment
 
 from . import bench_utils as bu
 
-GATE_LENGTHS = (33, 129)  # neither is a multiple of any tile size
-FINAL = {"ok", "oom", "unsupported", "incorrect"}  # not worth measuring again
+# Two lengths that end inside a tile. The last one is a multiple of 16, like every benchmark
+# length: Triton compiles separate code for those.
+GATE_LENGTHS = (33, 129, 144)
+FINAL = {"ok", "oom", "unsupported", "incorrect", "memory"}  # not worth measuring again
+STOPPING = {"incorrect", "memory"}  # the method is not measured any further
 
 
 class IncorrectResult(Exception):
@@ -50,20 +53,18 @@ def check(method, dtype, output, expected, where) -> dict:
 
 
 def run_gate(method, fn, config, device) -> float:
-    """Check short sequences first. Returns the time of the very first call, in ms.
+    """Check short sequences first. Returns the time of the first call at the last length, in ms.
 
-    That first call includes compiling the Triton kernel, which later calls reuse for every
-    sequence length.
+    For a Triton kernel that includes compiling the variant that all benchmark lengths use.
     """
-    scale, first = config.head_dim**-0.5, None
+    scale = config.head_dim**-0.5
     for n in GATE_LENGTHS:
         q, k, v = bu.make_inputs(config, device, seq_len=n, batch=1)
         result = []
         elapsed = bu.timed_ms(lambda: result.append(fn(q, k, v, config.causal, scale)), device)
-        first = elapsed if first is None else first
         expected, _ = dense_reference(q, k, v, causal=config.causal, softmax_scale=scale)
         check(method, config.dtype, result[0][0], expected, f"n={n}")
-    return first
+    return elapsed
 
 
 def prepare_job(method, config, device, inputs, reference, gates) -> tuple[bu.Job, dict]:
@@ -89,7 +90,7 @@ def prepare_job(method, config, device, inputs, reference, gates) -> tuple[bu.Jo
         ran_as = ran_as or bu.identify_sdpa_kernel(call)
     facts = {
         "ran_as": ran_as,
-        "compile_and_first_call_ms": gates[gate],  # at n=33, once per kernel variant
+        "compile_and_first_call_ms": gates[gate],  # at the last gate length, once per kernel
         "first_call_ms": first,  # at this length, already compiled
         **error,
     }
@@ -132,7 +133,7 @@ def run_benchmarks(
     finished = {row["key"]: row for row in store.latest()}
     stopped = dict(excluded or {})
     for row in finished.values():
-        if row["status"] == "incorrect" and bu.matches(row, identity):
+        if row["status"] in STOPPING and bu.matches(row, identity):
             stopped.setdefault(row["method"], f"stopped: {row['message']}")
 
     try:
@@ -154,7 +155,7 @@ def _run_rows(configs, methods, store, finished, stopped, identity, device, sett
             continue
         # Methods are compared with each other, so they are sampled together: if one is
         # missing, the ones that already succeeded are measured again next to it.
-        group = [name for name in methods if name not in settled or status[name] == "ok"]
+        group = [n for n in methods if n not in settled or (status[n] == "ok" and n not in stopped)]
         group_id = str(time.time_ns())
 
         def record(name, state, message="", **values):
@@ -192,25 +193,32 @@ def _run_rows(configs, methods, store, finished, stopped, identity, device, sett
         results, failures = bu.measure_interleaved(jobs, device, **settings)
         after = bu.gpu_state(device)
         measured = {}
-        for name in results:
+        jobs = {name: jobs[name] for name in results}
+        # Explicit attention goes first, so that its prebuilt mask is gone for the others.
+        for name in sorted(results, key=lambda n: n != "explicit"):
+            job = jobs.pop(name)
             try:
-                with jobs[name].context():
-                    measured[name] = {**facts[name], **results[name], **bu.measure_memory(jobs[name].call, device)}
+                with job.context():
+                    measured[name] = {**facts[name], **results[name], **bu.measure_memory(job.call, device)}
             except Exception as exc:
-                failures[name] = exc
+                failures[name] = exc.with_traceback(None)
+            job = None
         for name, exc in failures.items():
             record(name, *bu.classify_failure(exc))
         for name, values in measured.items():
-            reference_row = measured.get("fa1_triton_baseline")
-            problem = bu.memory_regression(values, reference_row) if name == "fa1_triton_opt" and reference_row else None
-            if problem:
-                record(name, "incorrect", problem)
-                stopped[name] = f"stopped: {problem}"
-            else:
-                record(name, "ok", gpu_before=before, gpu_after=after, **values)
+            state, message = "ok", ""
+            if name == "fa1_triton_opt":
+                baseline = measured.get("fa1_triton_baseline")
+                if baseline is None:
+                    message = "memory not compared: the baseline was not measured here"
+                elif problem := bu.memory_regression(values, baseline):
+                    state, message = "memory", problem
+                    stopped[name] = f"stopped: {problem}"
+            record(name, state, message, gpu_before=before, gpu_after=after, **values)
         # Drop the closures first: they keep masks and inputs alive.
         del inputs, reference, jobs, facts, measured, results
-        release_or_stop(device, ", ".join(group), config)
+        # Failures after the first may only be its consequence.
+        release_or_stop(device, next(iter(failures), ", ".join(group)), config)
     return executed
 
 

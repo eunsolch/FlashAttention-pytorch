@@ -275,7 +275,7 @@ def measure_interleaved(jobs: dict[str, Job], device, *, warmup, samples, max_se
             with active[name].context():
                 return action()
         except Exception as exc:  # returned to the caller, which records it
-            failures[name] = exc
+            failures[name] = exc.with_traceback(None)  # it would keep the call's tensors alive
             del active[name]
             return None
 
@@ -453,20 +453,24 @@ def write_comparison(rows: list[dict], path: Path) -> None:
             return "not measured"
         return f"{row['median_ms']:.3f}" if row["status"] == "ok" else row["status"]
 
+    def comparable(a, b):  # both succeeded, and were sampled in turn
+        return bool(a and b) and a["status"] == b["status"] == "ok" and a.get("group") == b.get("group")
+
     def ratio(a, b, text):
-        both = a and b and a["status"] == b["status"] == "ok"
-        return text(a["median_ms"] / b["median_ms"]) if both else ""
+        return text(a["median_ms"] / b["median_ms"]) if comparable(a, b) else ""
 
     lines = [
         "| Config | Baseline ms | Optimized ms | Speed-up | SDPA ms | Optimized against SDPA | Explicit ms | Optimized tile |",
         "|---|---|---|---|---|---|---|---|",
     ]
-    gains = []
+    gains, lengths = [], []
     for config, found in groups.items():
         base, best, sdpa, explicit = (found.get(m) for m in ("fa1_triton_baseline", "fa1_triton_opt", "sdpa", "explicit"))
         if base is None and best is None:
             continue
-        if base and best and base["status"] == best["status"] == "ok":
+        if any(row and row["status"] != "unsupported" for row in (base, best)):
+            lengths.append(config.seq_len)
+        if comparable(base, best):
             gains.append((config.seq_len, base["median_ms"] / best["median_ms"]))
         cells = [
             str(config), ms(base), ms(best), ratio(base, best, lambda x: f"{x:.2f}x"), ms(sdpa),
@@ -477,8 +481,12 @@ def write_comparison(rows: list[dict], path: Path) -> None:
     if gains:
         # Long sequences are what the kernel is for; short ones mostly time the launch.
         shortest = min(2048, max(n for n, _ in gains))
-        middle = statistics.median(gain for n, gain in gains if n >= shortest)
-        lines += ["", f"Median speed-up over the baseline for n >= {shortest}: {middle:.2f}x."]
+        long = [gain for n, gain in gains if n >= shortest]
+        lines += [
+            "",
+            f"Median speed-up over the baseline for n >= {shortest}: {statistics.median(long):.2f}x, "
+            f"from {len(long)} of {sum(n >= shortest for n in lengths)} configurations.",
+        ]
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 

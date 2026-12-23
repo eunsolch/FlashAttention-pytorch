@@ -31,6 +31,7 @@ STATUS_TEXT = {
     "oom": "out of memory",
     "unsupported": "unsupported",
     "incorrect": "wrong result",
+    "memory": "needs more memory than the baseline",
     "skipped": "not run",
     "error": "failed",
 }

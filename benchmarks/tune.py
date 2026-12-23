@@ -24,7 +24,9 @@ from flashattention_lab.env import collect_environment
 from . import bench_utils as bu
 
 MINIMUM_GAIN = 0.05
-SEQ_LEN = 2048
+# The size the README quotes. With less work the GPU's 40 SMs cannot be filled evenly, which
+# puts tall tiles at a disadvantage that disappears at the sizes that matter.
+SEQ_LEN, BATCH = 4096, 4
 
 
 def uses_tensor_cores(dtype: str, capability: tuple[int, int], triton_version: str) -> bool:
@@ -71,7 +73,7 @@ def tune(device="cuda", samples=20, max_seconds=5.0, log=print) -> tuple[dict, l
         table = TENSOR_CORE_CANDIDATES if uses_tensor_cores(dtype, capability, environment["triton"]) else CANDIDATE_TILES
         for head_dim, candidates in table.items():
             for causal in (False, True):
-                config = bu.Config(SEQ_LEN, head_dim, 1, 4, dtype, causal)
+                config = bu.Config(SEQ_LEN, head_dim, BATCH, 4, dtype, causal)
                 inputs, reference = bu.make_inputs(config, device), [None]
                 methods = {"baseline": bu.METHODS["fa1_triton_baseline"]}
                 methods |= {str(spec): bu.tile_method(spec) for spec in candidates}
