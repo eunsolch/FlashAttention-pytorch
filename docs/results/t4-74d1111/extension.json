@@ -1,0 +1,5 @@
+{
+  "built": true,
+  "tests_passed": true,
+  "contains_cuda_device_code": false
+}

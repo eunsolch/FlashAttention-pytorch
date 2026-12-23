@@ -1,0 +1,10 @@
+......ssssss......ssssss......ssssss......ssssss......ssssss......ssssss [ 28%]
+......ssssss......ssssss......ssssss......ssssss......ssssss......ssssss [ 56%]
+......ssssss......ssssss......ssssss........................ssssssss.... [ 84%]
+....ssssssss..s............ssssss......                                  [100%]
+=========================== short test summary info ============================
+SKIPPED [90] tests/cpu/test_aten.py:19: Apple MPS is not available
+SKIPPED [16] tests/cpu/test_aten.py:48: Apple MPS is not available
+SKIPPED [1] tests/cpu/test_aten.py:91: the C++ extension is built
+SKIPPED [6] tests/gpu/test_other_backends.py:29: bfloat16 needs compute capability 8.0
+142 passed, 113 skipped, 81 deselected in 2.64s

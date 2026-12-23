@@ -9,7 +9,8 @@ from pathlib import Path
 
 import pytest
 
-RESULTS = Path(__file__).resolve().parents[2] / "docs" / "results"
+REPO = Path(__file__).resolve().parents[2]
+RESULTS = REPO / "docs" / "results"
 FOLDERS = sorted(p for p in RESULTS.iterdir() if p.is_dir()) if RESULTS.exists() else []
 PRIVATE = re.compile(
     r"[\w.+-]+@[\w-]+\.\w+|/home/\w|/Users/\w|hostname=|GPU-[0-9a-f]{8}-|\b(?:\d{1,3}\.){3}\d{1,3}\b"
@@ -20,8 +21,8 @@ def load(folder):
     return [json.loads(line) for line in (folder / "results.jsonl").read_text().splitlines()]
 
 
-def test_the_verified_baseline_is_kept():
-    assert "t4-647a292" in [p.name for p in FOLDERS]
+def test_the_measured_runs_are_kept():
+    assert {"t4-647a292", "t4-74d1111", "t4-74d1111-triton3.2"} <= {p.name for p in FOLDERS}
 
 
 @pytest.mark.parametrize("folder", FOLDERS, ids=lambda p: p.name)
@@ -40,7 +41,7 @@ def test_reported_statistics_come_from_the_raw_samples(folder):
 @pytest.mark.parametrize("folder", FOLDERS, ids=lambda p: p.name)
 def test_nothing_private_is_published(folder):
     for path in folder.rglob("*"):
-        if path.suffix in {".json", ".jsonl", ".csv", ".md", ".xml", ".log"}:
+        if path.suffix in {".json", ".jsonl", ".csv", ".md", ".xml", ".log", ".txt"}:
             assert not PRIVATE.search(path.read_text()), path.name
 
 

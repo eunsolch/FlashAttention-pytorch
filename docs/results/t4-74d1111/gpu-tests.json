@@ -1,0 +1,11 @@
+{
+  "passed": 285,
+  "failed": 0,
+  "skipped": 157,
+  "skip_reasons": {
+    "bfloat16 needs compute capability 8.0": 133,
+    "the C++ extension is not built": 24
+  },
+  "failed_tests": [],
+  "exclude": []
+}
