@@ -16,8 +16,9 @@ needs_extension = pytest.mark.skipif(not backend_status()["aten"].available, rea
 @CAUSAL
 @pytest.mark.parametrize("dtype", DTYPES, ids=str)
 @pytest.mark.parametrize("seq_len", [16, 65, 129])
-def test_experimental_triton_backward(seq_len, dtype, causal):
-    check_backward((2, seq_len, 64), dtype=dtype, device=DEVICE, causal=causal)
+@pytest.mark.parametrize("head_dim", [32, 64, 128])
+def test_experimental_triton_backward(head_dim, seq_len, dtype, causal):
+    check_backward((2, seq_len, head_dim), dtype=dtype, device=DEVICE, causal=causal)
 
 
 @CAUSAL

@@ -29,3 +29,14 @@ def test_very_negative_scores_do_not_poison_padded_keys():
     q = torch.full((1, 33, 32), 1.0)
     v = torch.randn(1, 33, 32, generator=torch.Generator().manual_seed(0))
     check_backward(None, inputs=(q, -q, v), dtype=None, device="cpu", causal=False, softmax_scale=3.125, tile=(32, 32))
+
+
+@pytest.mark.parametrize("head_dim", [16, 64, 128])
+def test_default_tiles(head_dim):
+    check_backward((1, 65, head_dim), dtype=torch.float32, device="cpu", causal=True)
+
+
+@pytest.mark.parametrize("head_dim", [48, 256])
+def test_unsupported_head_dims_are_refused(head_dim):
+    with pytest.raises(ValueError, match="16, 32, 64, 128"):
+        check_backward((1, 16, head_dim), dtype=torch.float32, device="cpu", causal=False)

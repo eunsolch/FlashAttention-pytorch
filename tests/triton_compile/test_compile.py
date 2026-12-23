@@ -1,4 +1,4 @@
-"""Compile every shipped Triton kernel configuration to GPU code, without a GPU.
+"""Compile every default Triton kernel configuration to GPU code, without a GPU.
 
 This catches what the interpreter cannot: Python that Triton has no translation for (the
 original kernels used ``break`` and ``continue``) and tiles that need more shared memory
@@ -35,7 +35,8 @@ def supported(capability, dtype):
 @pytest.mark.parametrize("capability", SHARED_MEMORY, ids=["T4-sm75", "Ampere-sm80"])
 @pytest.mark.parametrize("dtype", TYPE_NAMES, ids=str)
 @pytest.mark.parametrize("causal", [False, True], ids=["full", "causal"])
-@pytest.mark.parametrize("head_dim,renorm", [*((d, True) for d in TRITON_HEAD_DIMS), (64, False), (128, False)])
+@pytest.mark.parametrize("renorm", [True, False], ids=["fa1", "fa2"])
+@pytest.mark.parametrize("head_dim", TRITON_HEAD_DIMS)
 def test_forward_kernel_compiles_and_fits(head_dim, renorm, causal, dtype, capability):
     if not supported(capability, dtype):
         pytest.skip("bfloat16 needs compute capability 8.0")
@@ -58,7 +59,7 @@ def test_forward_kernel_compiles_and_fits(head_dim, renorm, causal, dtype, capab
 @pytest.mark.parametrize("capability", SHARED_MEMORY, ids=["T4-sm75", "Ampere-sm80"])
 @pytest.mark.parametrize("dtype", TYPE_NAMES, ids=str)
 @pytest.mark.parametrize("causal", [False, True], ids=["full", "causal"])
-@pytest.mark.parametrize("head_dim", [32, 64, 128])
+@pytest.mark.parametrize("head_dim", [16, 32, 64, 128])
 def test_backward_kernel_compiles_and_fits(head_dim, causal, dtype, capability):
     if not supported(capability, dtype):
         pytest.skip("bfloat16 needs compute capability 8.0")

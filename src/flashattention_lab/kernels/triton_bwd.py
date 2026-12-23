@@ -9,6 +9,9 @@ import triton.language as tl
 
 from ..common.spec import triton_spec
 
+# At 256 even 16x16 tiles need more shared memory than a T4 or a small Ampere GPU has.
+BACKWARD_HEAD_DIMS = (16, 32, 64, 128)
+
 
 @triton.jit
 def attention_bwd_kernel(
@@ -66,13 +69,15 @@ def attention_bwd_kernel(
 
 def pick_backward_tiles(head_dim):
     """Four float32 products per tile pair need more shared memory than the forward pass."""
-    size = 32 if head_dim <= 128 else 16
+    size = 32 if head_dim <= 64 else 16
     return triton_spec(size, size, head_dim)
 
 
 def attention_backward(q, k, v, o, do, lse, *, causal, softmax_scale, tile=None, dlse=None):
     """Gradients of ``sum(o * do) + sum(lse * dlse)`` for ``(batch, n, d)`` inputs."""
     batch, n, head_dim = q.shape
+    if head_dim not in BACKWARD_HEAD_DIMS:
+        raise ValueError(f"the backward kernel supports head dimensions {BACKWARD_HEAD_DIMS}, got {head_dim}")
     spec = pick_backward_tiles(head_dim) if tile is None else triton_spec(*tile, head_dim)
     q, k, v, do, lse = (t.contiguous() for t in (q, k, v, do, lse))
     correction = (do.float() * o.float()).sum(-1)
@@ -80,10 +85,11 @@ def attention_backward(q, k, v, o, do, lse, *, causal, softmax_scale, tile=None,
         correction = correction - dlse.float()
     dq = torch.zeros(q.shape, device=q.device, dtype=torch.float32)  # atomics add to this
     dk, dv = torch.empty_like(k), torch.empty_like(v)
-    attention_bwd_kernel[(batch, triton.cdiv(n, spec.bc))](
-        q, k, v, do, lse, correction, dq, dk, dv,
-        softmax_scale, n,
-        HEAD_DIM=head_dim, BR=spec.br, BC=spec.bc, CAUSAL=causal,
-        num_warps=spec.num_warps,
-    )
+    with torch.cuda.device_of(q):  # Triton launches on the current GPU
+        attention_bwd_kernel[(batch, triton.cdiv(n, spec.bc))](
+            q, k, v, do, lse, correction, dq, dk, dv,
+            softmax_scale, n,
+            HEAD_DIM=head_dim, BR=spec.br, BC=spec.bc, CAUSAL=causal,
+            num_warps=spec.num_warps,
+        )
     return dq.to(q.dtype), dk, dv

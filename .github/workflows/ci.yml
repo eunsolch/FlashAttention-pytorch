@@ -86,10 +86,10 @@ jobs:
       - name: Install
         run: |
           pip install --index-url https://download.pytorch.org/whl/cpu torch==${{ matrix.torch }}
-          pip install numpy pytest triton==${{ matrix.triton }}
+          pip install numpy pytest pytest-xdist triton==${{ matrix.triton }}
       - name: Run the kernels in the interpreter
         env:
           TRITON_INTERPRET: "1"
         run: python -m pytest -q tests/triton_interpreter
       - name: Compile the kernels for sm_75 and sm_80
-        run: python -m pytest -q tests/triton_compile
+        run: python -m pytest -q -n auto tests/triton_compile
