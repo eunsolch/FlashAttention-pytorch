@@ -59,3 +59,195 @@ def test_baseline_figures_quoted_in_the_documentation():
     tests = ET.parse(RESULTS / "t4-647a292" / "gpu-tests.xml").iter("testcase")
     outcomes = Counter("skipped" if t.find("skipped") is not None else "failed" if len(t) else "passed" for t in tests)
     assert outcomes == {"passed": 249, "skipped": 113}
+
+
+# --- The final run: every number in the README is computed here from raw samples ----------
+
+BASELINE, OPTIMIZED = "fa1_triton_baseline", "fa1_triton_opt"
+
+
+def by_config(name):
+    """{(length, head dim, batch, causal): {method: row}}, with medians recomputed from the samples."""
+    found = {}
+    for r in load(RESULTS / name):
+        if r["status"] == "ok":
+            r["median"] = statistics.median(r["samples_ms"])
+            found.setdefault((r["seq_len"], r["head_dim"], r["batch"], r["causal"]), {})[r["method"]] = r
+    for methods in found.values():
+        assert len({r["group"] for r in methods.values()}) == 1, "ratios need samples taken in turn"
+    return found
+
+
+def by_config_sequential(name):
+    """Medians of the first run, which timed one method after another and so has no groups."""
+    found = {}
+    for r in load(RESULTS / name):
+        if r["status"] == "ok":
+            config = (r["seq_len"], r["head_dim"], r["batch"], r["causal"])
+            found.setdefault(config, {})[r["method"]] = statistics.median(r["samples_ms"])
+    return found
+
+
+def ratios(configs, over, under, keep=lambda config: True):
+    return {c: m[over]["median"] / m[under]["median"] for c, m in configs.items() if keep(c)}
+
+
+@pytest.fixture(scope="module")
+def supported():
+    return by_config("t4-74d1111")
+
+
+@pytest.fixture(scope="module")
+def diagnostic():
+    return by_config("t4-74d1111-triton3.2")
+
+
+@pytest.fixture(scope="module")
+def readme():
+    return (REPO / "README.md").read_text(encoding="utf-8")
+
+
+def long(config):
+    return config[0] >= 2048
+
+
+def test_readme_test_counts():
+    text = (REPO / "README.md").read_text(encoding="utf-8")
+    cases = list(ET.parse(RESULTS / "t4-74d1111" / "gpu-tests.xml").iter("testcase"))
+    skips = Counter(t.find("skipped").get("message") for t in cases if t.find("skipped") is not None)
+    assert all(t.find("failure") is None and t.find("error") is None for t in cases)
+    passed = len(cases) - sum(skips.values())
+    assert (passed, sorted(skips.values())) == (285, [24, 133])
+    assert "285 passed, 0 failed, 157 skipped" in text
+    log = (RESULTS / "t4-74d1111" / "extension-tests.txt").read_text()
+    assert "142 passed, 113 skipped" in log and "142 passed, 113 skipped" in text
+
+
+def test_readme_speedups(supported, readme):
+    gains = ratios(supported, BASELINE, OPTIMIZED, long)
+    assert len(gains) == 16 and min(gains.values()) > 1
+    assert f"**{statistics.median(gains.values()):.2f}x**" == "**2.05x**" and "**2.05x**" in readme
+    for head_dim in (64, 128):
+        found = [g for c, g in gains.items() if c[1] == head_dim]
+        assert f"{min(found):.2f}x to {max(found):.2f}x at head dimension {head_dim}" in readme
+    best = max(gains, key=gains.get)
+    means = statistics.mean(supported[best][BASELINE]["samples_ms"]) / statistics.mean(supported[best][OPTIMIZED]["samples_ms"])
+    assert f"{gains[best]:.2f}x" == "2.83x" and f"{means:.2f}x" == "2.63x" and "2.63x" in readme
+
+
+def test_readme_regressions(supported, readme):
+    """The settings that lose are in the README too."""
+    slower = {c: g for c, g in ratios(supported, BASELINE, OPTIMIZED).items() if g < 1}
+    assert len(slower) == 6 and all(n <= 1024 and d == 64 for n, d, _, _ in slower)
+    for (n, d, batch, causal), gain in slower.items():
+        row = supported[n, d, batch, causal]
+        faster = sum(o < b for o, b in zip(row[OPTIMIZED]["samples_ms"], row[BASELINE]["samples_ms"]))
+        assert (
+            f"| {n} | {batch} | {'causal' if causal else 'full'} | {row[BASELINE]['median']:.3f} | "
+            f"{row[OPTIMIZED]['median']:.3f} | {gain:.2f}x | {faster} of 30 |"
+        ) in readme
+
+
+def test_readme_latency_table(supported, readme):
+    for (n, d, batch, causal), m in supported.items():
+        if long((n,)) and batch == 4:
+            base, best, sdpa, explicit = (m[x]["median"] for x in (BASELINE, OPTIMIZED, "sdpa", "explicit"))
+            assert (
+                f"| {n} | {d} | {'causal' if causal else 'full'} | {base:.2f} | {best:.2f} | {base / best:.2f}x | "
+                f"{sdpa:.2f} | {explicit:.2f} | {best / sdpa:.1f}x slower |"
+            ) in readme
+
+
+def test_readme_gap_to_pytorch(supported, readme):
+    gap = ratios(supported, OPTIMIZED, "sdpa", long).values()
+    assert f"{min(gap):.1f} to {max(gap):.1f} times slower than SDPA" in readme
+    default = ratios(supported, BASELINE, "sdpa", lambda c: c[0] >= 1024).values()
+    assert f"{min(default):.1f} to {max(default):.1f} times slower" in readme
+    losses = sum(g > 1 for g in ratios(supported, OPTIMIZED, "explicit").values())
+    assert f"slower than explicit attention in {losses} of 40" in readme
+
+
+def test_readme_memory(supported, diagnostic, readme):
+    for configs in (supported, diagnostic):
+        for m in configs.values():
+            assert m[OPTIMIZED]["incremental_bytes"] == m[BASELINE]["incremental_bytes"]
+    saved = max(1 - m[OPTIMIZED]["incremental_bytes"] / m["explicit"]["incremental_bytes"] for m in supported.values())
+    assert f"{saved:.1%}" == "99.2%" and "99.2%" in readme
+    for head_dim in (64, 128):
+        m = supported[4096, head_dim, 4, False]
+        mib = [m[x]["incremental_bytes"] / 2**20 for x in ("explicit", "sdpa", BASELINE, OPTIMIZED)]
+        assert f"| {head_dim} | {mib[0]:.0f} MiB | {mib[1]:.2f} MiB | {mib[2]:.2f} MiB | {mib[3]:.2f} MiB |" in readme
+
+
+def test_readme_accuracy(supported, readme):
+    worst = {x: max(m[x]["relative_error"] for m in supported.values()) for x in (BASELINE, OPTIMIZED)}
+    assert max(worst.values()) < 2 * 2**-10
+    assert f"{worst[BASELINE]:.1e}" in readme and f"{worst[OPTIMIZED]:.1e}" in readme
+
+
+def test_readme_settings_are_the_measured_ones(supported, readme):
+    for (n, d, batch, causal), m in supported.items():
+        if (n, batch) == (4096, 4):
+            tile = m[OPTIMIZED]["ran_as"].removeprefix("triton ")
+            br, bc, warps, chunk = re.fullmatch(r"(\d+)x(\d+)-w(\d+)-c(\d+)-f32", tile).groups()
+            setting = f"TileSpec({br}, {bc}, num_warps={warps}, chunk={chunk}, widen=True)"
+            assert f"| {d} | {'causal' if causal else 'full'} | `{setting}` |" in readme
+
+
+def test_readme_diagnostic_table(supported, diagnostic, readme):
+    """Triton 3.2 is compared with SDPA from its own run only, and the drift of SDPA is stated."""
+    assert {r["triton"] for m in diagnostic.values() for r in m.values()} == {"3.2.0"}
+    assert {r["triton"] for m in supported.values() for r in m.values()} == {"3.8.0"}
+    for (n, d, batch, causal), m in diagnostic.items():
+        base, best, sdpa = (m[x]["median"] for x in (BASELINE, OPTIMIZED, "sdpa"))
+        assert (
+            f"| {n} | {d} | {'causal' if causal else 'full'} | {base:.2f} | {best:.2f} | {sdpa:.2f} | {sdpa / best:.2f}x |"
+        ) in readme
+    lead = ratios(diagnostic, "sdpa", OPTIMIZED).values()
+    assert len(lead) == 8 and f"{min(lead):.2f}x to {max(lead):.2f}x" in readme
+    drift = [m["sdpa"]["median"] / supported[c]["sdpa"]["median"] for c, m in diagnostic.items()]
+    assert f"{min(drift):.2f} to {max(drift):.2f} times slower" in readme
+    compiler = [supported[c][BASELINE]["median"] / m[BASELINE]["median"] for c, m in diagnostic.items()]
+    assert f"{min(compiler):.1f} to {max(compiler):.1f} times faster" in readme
+    wins = sum(m[OPTIMIZED]["median"] < supported[c]["sdpa"]["median"] for c, m in diagnostic.items())
+    assert wins == 3 and "3 of 8" in readme
+
+
+def test_readme_drift_between_sessions(supported, diagnostic, readme):
+    first = by_config_sequential("t4-647a292")
+    drift = [first[c]["sdpa"] / m["sdpa"]["median"] for c, m in supported.items() if long(c)]
+    assert f"up to {max(max(drift), 1 / min(drift)):.1f} times at length 2048" in readme
+    pytorch = [m[x]["median"] / supported[c][x]["median"] for c, m in diagnostic.items() for x in ("sdpa", "explicit")]
+    assert min(pytorch) > 1 and f"at most {max(pytorch):.2f} times" in readme
+
+
+def test_tuning_table_in_the_performance_analysis():
+    page = (REPO / "docs" / "performance.md").read_text(encoding="utf-8")
+    details = json.loads((RESULTS / "t4-74d1111" / "tiles.json").read_text())["details"]
+    timed = {}
+    for d in details:
+        for name, samples in {"baseline": d["baseline"], **d["candidates"]}.items():
+            timed[d["head_dim"], d["causal"], name] = statistics.median(samples["samples_ms"])
+    with (REPO / "docs" / "performance" / "compile_sm75_triton3.8.0_candidates.csv").open() as f:
+        blocks = {(int(r["head_dim"]), r["tile"]): r["blocks_per_sm"] for r in csv.DictReader(f)}
+    settings = {(d, name) for d, _, name in timed}
+    assert len(settings) == 14
+    for head_dim, name in settings:
+        full, causal = timed[head_dim, False, name], timed[head_dim, True, name]
+        if name == "baseline":
+            tile = {64: "64x64-w8", 128: "32x32-w8"}[head_dim]
+            row = f"| {head_dim} | baseline {tile} | {blocks[head_dim, tile]} | {full:.2f} | | {causal:.2f} | |"
+        else:
+            gains = [timed[head_dim, mask, "baseline"] / ms for mask, ms in ((False, full), (True, causal))]
+            row = f"| {head_dim} | {name} | {blocks[head_dim, name]} | {full:.2f} | {gains[0]:.2f}x | {causal:.2f} | {gains[1]:.2f}x |"
+        assert row in page
+
+
+def test_only_the_verified_tiles_are_defaults_on_a_t4():
+    """The faster settings lose on short inputs, so they stay a choice."""
+    import torch
+
+    from flashattention_lab.common.spec import BASELINE_TILES, pick_triton_tiles
+
+    for head_dim, tile in BASELINE_TILES.items():
+        assert pick_triton_tiles(head_dim, torch.float16, (7, 5)) == tile

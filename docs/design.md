@@ -29,13 +29,13 @@ Triton has no `break` or `continue`. The causal early exit is therefore part of 
 ## Precision
 
 - Scores, the running statistics and the output accumulate in float32, and the result is rounded to the input dtype. This holds inside `torch.autocast` too.
-- In the Triton kernel, unless `widen` is set, 16-bit inputs are multiplied in their own dtype with float32 accumulation, so tensor cores can be used where the GPU has them. For the product with `V` the softmax weights are first rounded to that dtype. The running sum uses the unrounded weights. The PyTorch and C++ versions multiply in float32 throughout.
+- In the Triton kernel, unless `widen` is set, 16-bit inputs are multiplied in their own dtype with float32 accumulation, so Triton can use tensor cores where it supports them (compute capability 8.0 and later; not on a T4). For the product with `V` the softmax weights are first rounded to that dtype. The running sum uses the unrounded weights. The PyTorch and C++ versions multiply in float32 throughout.
 - For float32 inputs Triton's default is TF32, which keeps 10 fraction bits. The kernels request IEEE products instead.
 - Element offsets are 64-bit. In float16, 2^31 elements is only 4 GB.
 
 ## Tile sizes
 
-On compute capability 8.0 and later, 16-bit products use tensor cores, and Triton fetches key tiles ahead of time, which needs shared memory for several of them. Triton lowers every other product to multiply-adds on float32 copies of the operands. A thread block can use 64 KB of shared memory on a T4, 163 KB on capability 8.0, and 99 KB on 8.6 and 8.9. The last figure sets the limit for newer GPUs here.
+On compute capability 8.0 and later, 16-bit products use tensor cores, and Triton fetches key tiles ahead of time, which needs shared memory for several of them. Triton 3.3 and later lower every other product to multiply-adds on float32 copies of the operands. A thread block can use 64 KB of shared memory on a T4, 163 KB on capability 8.0, and 99 KB on 8.6 and 8.9. The last figure sets the limit for newer GPUs here.
 
 Shared memory reported by the compiler for the forward kernel (Triton 3.8.0, compiled as a launch would):
 
@@ -49,7 +49,7 @@ Shared memory reported by the compiler for the forward kernel (Triton 3.8.0, com
 
 `tests/triton_compile` compiles every default configuration, for each supported head dimension, dtype and mask, and fails if one no longer fits. The experimental backward kernel needs more memory per tile. It uses smaller tiles and stops at head dimension 128, because 256 does not fit even with 16x16.
 
-These sizes were chosen to fit. They have not been tuned for speed, which needs a GPU.
+These sizes were chosen to fit, not for speed. Faster settings for float16 on a T4 were measured later at head dimensions 64 and 128. They are listed in the [README](../README.md#optimization) and are not the default, because they lose on some short sequences. The sizes for compute capability 8.0 and later have only been compiled.
 
 ## What the official kernels have and this does not
 
