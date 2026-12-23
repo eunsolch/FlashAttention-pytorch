@@ -26,19 +26,19 @@ def pick_tiles(head_dim: int) -> TileSpec:
 def pick_triton_tiles(head_dim: int, dtype: torch.dtype, capability: tuple[int, int] | None) -> TileSpec:
     """Tiles whose working set fits in one GPU thread block's shared memory.
 
-    16-bit matmuls on compute capability 8.0 or later use tensor cores and keep little in
-    shared memory. Triton lowers every other matmul to ordinary multiply-adds, which hold
-    whole operands there, and a T4 (7.5) also has less of it: 64 KB per block against at
-    least 99 KB. Sizes were chosen from the compiler's reported usage and are checked by
-    ``tests/triton_compile``. ``capability`` is None in the CPU interpreter.
+    16-bit matmuls on compute capability 8.0 or later use tensor cores. Triton also fetches
+    key tiles ahead of time there, which needs room for several of them. It lowers every
+    other matmul to ordinary multiply-adds on float32 copies of the operands, and a T4 (7.5)
+    has only 64 KB per block, against at least 99 KB from 8.0 on. Sizes were chosen from the
+    compiler's reported usage and are checked by ``tests/triton_compile``. ``capability`` is
+    None in the CPU interpreter.
     """
     tensor_cores = dtype != torch.float32 and capability is not None and capability >= (8, 0)
     if tensor_cores:
-        br, bc = (128, 128) if head_dim <= 64 else (64, 128) if head_dim <= 128 else (64, 64)
+        size = 128 if head_dim <= 64 else 64 if head_dim <= 128 else 32
     else:
         size = 64 if head_dim <= 64 else 32 if head_dim <= 128 else 16
-        br, bc = size, size
-    return triton_spec(br, bc, head_dim)
+    return triton_spec(size, size, head_dim)
 
 
 def triton_spec(br: int, bc: int, head_dim: int) -> TileSpec:
@@ -73,5 +73,5 @@ CANDIDATE_TILES = {
 # The same question where 16-bit products do use tensor cores. Widening would turn them off.
 TENSOR_CORE_CANDIDATES = {
     64: [TileSpec(64, 64, 4), TileSpec(128, 64, 4), TileSpec(64, 128, 4), TileSpec(128, 128, 4)],
-    128: [TileSpec(64, 32, 4), TileSpec(64, 64, 4), TileSpec(128, 64, 8)],
+    128: [TileSpec(64, 32, 4), TileSpec(64, 64, 4), TileSpec(64, 64, 8), TileSpec(128, 32, 8)],
 }

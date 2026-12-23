@@ -35,16 +35,17 @@ Triton has no `break` or `continue`. The causal early exit is therefore part of 
 
 ## Tile sizes
 
-16-bit products on compute capability 8.0 and later use tensor cores and need little shared memory. Triton lowers every other product to multiply-adds that keep whole operands in shared memory. A T4 has 64 KB of it per thread block.
+On compute capability 8.0 and later, 16-bit products use tensor cores, and Triton fetches key tiles ahead of time, which needs shared memory for several of them. Triton lowers every other product to multiply-adds on float32 copies of the operands. A thread block can use 64 KB of shared memory on a T4, 163 KB on capability 8.0, and 99 KB on 8.6 and 8.9. The last figure sets the limit for newer GPUs here.
 
-Shared memory reported by the compiler for the forward kernel (Triton 3.8.0):
+Shared memory reported by the compiler for the forward kernel (Triton 3.8.0, compiled as a launch would):
 
 | Target | dtype | Head dim | 128x128 | 64x64 | 32x32 | Shipped |
 |---|---|---|---|---|---|---|
 | sm_75 | float16 | 64 | 96 KB, does not fit | 32 KB | 16 KB | 64x64 |
 | sm_75 | float32 | 64 | 128 KB, does not fit | 48 KB | 24 KB | 64x64 |
-| sm_75 | float16 | 128 | not measured | 64 KB | 32 KB | 32x32 |
-| sm_80 | float16 | 64 | 32 KB | 16 KB | not measured | 128x128 |
+| sm_75 | float16 | 128 | 128 KB, does not fit | 64 KB | 32 KB | 32x32 |
+| sm_80 | float16 | 64 | 80 KB | 40 KB | 22 KB | 128x128 |
+| sm_80 | float16 | 128 | 160 KB, does not fit | 88 KB | 42 KB | 64x64 |
 
 `tests/triton_compile` compiles every default configuration, for each supported head dimension, dtype and mask, and fails if one no longer fits. The experimental backward kernel needs more memory per tile. It uses smaller tiles and stops at head dimension 128, because 256 does not fit even with 16x16.
 
