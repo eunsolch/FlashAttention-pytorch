@@ -127,7 +127,7 @@ REQUEST = dict(variant="fa1", device_type="cuda", dtype=torch.float16, head_dim=
 @pytest.fixture
 def working_triton(monkeypatch):
     """Pretend a CUDA machine with Triton, so the selection rules can be tested anywhere."""
-    monkeypatch.setattr(backends, "_triton_problem", lambda: None)
+    monkeypatch.setattr(backends, "_triton_status", lambda: backends.BackendStatus(True))
     monkeypatch.setattr(backends, "_native_bf16", lambda: False)
 
 
@@ -179,3 +179,70 @@ def test_environment_report_is_json_and_not_identifying():
     text = json.dumps(collect_environment())
     assert {"python", "torch", "backends", "gpu"} <= set(json.loads(text))
     assert getpass.getuser() not in text and socket.gethostname() not in text
+
+
+def test_everything_runs_on_the_device_of_the_inputs(monkeypatch):
+    """Triton launches on PyTorch's *current* GPU, so that has to be the one holding q."""
+    import contextlib
+
+    events = []
+
+    @contextlib.contextmanager
+    def device_of(tensor):
+        events.append("enter")
+        yield
+        events.append("exit")
+
+    def fake_triton(*args):
+        events.append("run")
+        return torch.zeros(1, 16, 32), torch.zeros(1, 16)
+
+    monkeypatch.setattr(torch.cuda, "device_of", device_of)
+    monkeypatch.setattr(backends, "select_backend", lambda *a, **k: (events.append("select"), ("triton", None))[1])
+    monkeypatch.setitem(sys.modules, "flashattention_lab.fa1.triton.impl", types.SimpleNamespace(fa1_triton=fake_triton))
+    q = torch.zeros(1, 16, 32)
+    flash_attention(q, q, q)
+    assert events == ["enter", "select", "run", "exit"]
+
+
+@pytest.mark.parametrize("value,expected", [("1", True), ("true", True), ("YES", True), ("on", True), ("0", False), ("", False), ("2", False)])
+def test_interpreter_switch_is_read_the_way_triton_reads_it(monkeypatch, value, expected):
+    """Otherwise TRITON_INTERPRET=true would run on the CPU and be reported as the GPU backend."""
+    monkeypatch.setenv("TRITON_INTERPRET", value)
+    assert backends.interpreter_requested() is expected
+
+
+def test_a_learnable_softmax_scale_is_refused():
+    q = torch.zeros(1, 16, 32)
+    with pytest.raises(ValueError, match="softmax_scale is a constant"):
+        flash_attention(q, q, q, softmax_scale=torch.tensor(0.5, requires_grad=True))
+    flash_attention(q, q, q, softmax_scale=torch.tensor(0.5))
+
+
+def test_tile_accepts_numpy_integers_and_explains_bad_values():
+    import numpy as np
+
+    q = torch.zeros(1, 16, 32)
+    assert flash_attention(q, q, q, tile=(np.int64(8), np.int64(4)), return_info=True)[2].br == 8
+    for bad in (64, (8,), (8.5, 8), ("8", 8)):
+        with pytest.raises(ValueError, match="tile must be two positive integers"):
+            flash_attention(q, q, q, tile=bad)
+
+
+def test_environment_report_leaves_out_loader_paths(monkeypatch):
+    """A stale extension fails with a message that contains its path, and so the user name."""
+    from flashattention_lab.env import collect_environment
+
+    def broken(name):
+        if name == "flashattention_lab._aten":
+            raise ImportError("dlopen(/home/alice/lab/_aten.so): symbol not found")
+        return original(name)
+
+    original = backends.importlib.import_module
+    monkeypatch.setattr(backends.importlib, "import_module", broken)
+    status = backend_status()["aten"]
+    assert "rebuild" in status.reason and "alice" in status.error
+    assert "alice" not in str(collect_environment())
+    q = torch.zeros(1, 16, 32)
+    with pytest.raises(BackendUnavailableError, match="symbol not found"):
+        flash_attention(q, q, q, backend="aten")

@@ -24,39 +24,52 @@ class BackendUnavailableError(RuntimeError):
 class BackendStatus:
     available: bool
     reason: str = ""
+    error: str = ""  # the exception text, which may contain local paths
+
+    @property
+    def explanation(self) -> str:
+        return f"{self.reason} ({self.error})" if self.error else self.reason
 
 
-def _import_problem(module: str, hint: str) -> str | None:
+def _import_status(module: str, hint: str) -> BackendStatus:
     try:
         importlib.import_module(module)
     except Exception as exc:  # a broken install can raise more than ImportError
-        return f"{hint} ({type(exc).__name__}: {exc})"
-    return None
+        return BackendStatus(False, hint, f"{type(exc).__name__}: {exc}")
+    return BackendStatus(True)
 
 
-def _interpreting() -> bool:
-    return os.environ.get("TRITON_INTERPRET") == "1"
+def interpreter_requested() -> bool:
+    """Whether Triton will interpret kernels on the CPU, by the same rule as Triton itself."""
+    return os.environ.get("TRITON_INTERPRET", "").lower() in {"1", "true", "yes", "on", "y"}
 
 
-def _triton_problem() -> str | None:
-    """Why Triton cannot use a GPU here, or None if it can."""
+def _triton_status() -> BackendStatus:
     if not torch.cuda.is_available():
-        return "PyTorch sees no CUDA device"
-    if _interpreting():
-        return "TRITON_INTERPRET=1 runs kernels on the CPU; use the triton-interpreter backend"
-    return _import_problem("triton", "Triton cannot be imported")
+        return BackendStatus(False, "PyTorch sees no CUDA device")
+    if interpreter_requested():
+        return BackendStatus(
+            False, "TRITON_INTERPRET is set, which runs kernels on the CPU; use the triton-interpreter backend"
+        )
+    return _import_status("triton", "Triton cannot be imported")
 
 
-def _interpreter_problem() -> str | None:
-    if not _interpreting():
-        return "set TRITON_INTERPRET=1 before starting Python to interpret Triton kernels on the CPU"
-    return _import_problem("triton", "Triton cannot be imported (it has Linux wheels only)")
+def _interpreter_status() -> BackendStatus:
+    if not interpreter_requested():
+        return BackendStatus(
+            False, "set TRITON_INTERPRET=1 before starting Python to interpret Triton kernels on the CPU"
+        )
+    return _import_status("triton", "Triton cannot be imported; it has Linux wheels only")
 
 
-def _aten_problem() -> str | None:
-    return _import_problem(
-        "flashattention_lab._aten",
-        "the C++ extension is not built; see 'Optional C++ extension' in the README",
+def _aten_status() -> BackendStatus:
+    status = _import_status(
+        "flashattention_lab._aten", "the C++ extension is not built; see 'Optional C++ extension' in the README"
+    )
+    if status.available or status.error.startswith("ModuleNotFoundError"):
+        return status
+    return BackendStatus(
+        False, "the C++ extension is built but does not load with this PyTorch; rebuild it", status.error
     )
 
 
@@ -68,13 +81,12 @@ def _native_bf16() -> bool:
 
 def backend_status() -> dict[str, BackendStatus]:
     """Report every backend, with the reason for each one that is unavailable."""
-    problems = {
-        "torch": None,
-        "triton": _triton_problem(),
-        "triton-interpreter": _interpreter_problem(),
-        "aten": _aten_problem(),
+    return {
+        "torch": BackendStatus(True),
+        "triton": _triton_status(),
+        "triton-interpreter": _interpreter_status(),
+        "aten": _aten_status(),
     }
-    return {name: BackendStatus(problem is None, problem or "") for name, problem in problems.items()}
 
 
 def _is_power_of_two(x: int) -> bool:
@@ -104,12 +116,12 @@ def _problem(backend, *, device_type, fp8, needs_grad, **call) -> str | None:
     if backend == "triton":
         if device_type != "cuda":
             return f"the Triton backend needs CUDA tensors, got {device_type}"
-        return _triton_problem() or _kernel_limits(fp8=fp8, needs_grad=needs_grad, on_gpu=True, **call)
+        return _triton_status().explanation or _kernel_limits(fp8=fp8, needs_grad=needs_grad, on_gpu=True, **call)
     if backend == "triton-interpreter":
         if device_type != "cpu":
             return f"the Triton interpreter needs CPU tensors, got {device_type}"
-        return _interpreter_problem() or _kernel_limits(fp8=fp8, needs_grad=needs_grad, on_gpu=False, **call)
-    return "FP8 is only simulated, and only by the torch backend" if fp8 else _aten_problem()
+        return _interpreter_status().explanation or _kernel_limits(fp8=fp8, needs_grad=needs_grad, on_gpu=False, **call)
+    return "FP8 is only simulated, and only by the torch backend" if fp8 else _aten_status().explanation or None
 
 
 def select_backend(

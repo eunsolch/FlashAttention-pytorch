@@ -62,6 +62,19 @@ def test_gradients_match_autograd(use_lse, device, tile, causal):
 
 
 @needs_extension
+def test_autocast_does_not_lower_the_internal_precision():
+    q, k, v = (t.requires_grad_() for t in make_qkv((2, 129, 32)))
+    with torch.autocast("cpu", dtype=torch.bfloat16):
+        o, lse = flash_attention(q, k, v, causal=True, softmax_scale=1.0, backend="aten")
+        o.sum().backward()
+    expected_o, expected_lse = reference_forward(q, k, v, causal=True, softmax_scale=1.0)
+    assert_output_close(o, expected_o, torch.float32)
+    assert_lse_close(lse, expected_lse)
+    for leaf, want in zip((q, k, v), reference_gradients(q, k, v, torch.ones_like(q), causal=True, softmax_scale=1.0)):
+        assert_gradient_close(leaf.grad, want, torch.float32)
+
+
+@needs_extension
 def test_the_extension_checks_its_own_arguments():
     from flashattention_lab import _aten
 

@@ -9,7 +9,6 @@ import argparse
 import json
 import platform
 import subprocess
-from dataclasses import asdict
 from importlib import metadata
 
 import torch
@@ -60,7 +59,8 @@ def collect_environment() -> dict:
         "flashattention_lab": _version("flashattention-lab"),
         "gpu": _gpu(),
         "mps": torch.backends.mps.is_available(),
-        "backends": {name: asdict(status) for name, status in backend_status().items()},
+        # Not the exception text: a loader error contains the full path of the file.
+        "backends": {n: {"available": s.available, "reason": s.reason} for n, s in backend_status().items()},
     }
 
 

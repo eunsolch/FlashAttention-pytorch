@@ -1,12 +1,14 @@
 """Tiled exact attention in plain PyTorch, for any device PyTorch supports.
 
 This is a readable reference for the algorithm, not a fused kernel: each tile issues
-several separate PyTorch operations, so it is slower than dense attention.
+several separate PyTorch operations, and it is not meant to be fast.
 
-All arithmetic is in float32 whatever the input dtype. The output is rounded once, at
-the end, to the dtype of ``q``.
+All arithmetic is in float32 whatever the input dtype, including inside
+``torch.autocast``. The output is rounded once, at the end, to the dtype of ``q``.
 """
 from __future__ import annotations
+
+import functools
 
 import torch
 from torch.autograd.function import once_differentiable
@@ -14,6 +16,22 @@ from torch.autograd.function import once_differentiable
 from .mask import mask_future_keys, tile_is_all_future
 
 
+def without_autocast(fn):
+    """Run ``fn(q, ...)`` with autocast off for ``q``'s device.
+
+    Autocast would turn the float32 matmuls into 16-bit ones. The log-sum-exp would then be
+    too coarse for the backward pass, which runs outside autocast, to rebuild the weights.
+    """
+
+    @functools.wraps(fn)
+    def wrapper(q, *args, **kwargs):
+        with torch.autocast(q.device.type, enabled=False):
+            return fn(q, *args, **kwargs)
+
+    return wrapper
+
+
+@without_autocast
 def blockwise_forward(q, k, v, *, causal, softmax_scale, br, bc, renorm_each_block):
     """Attention over ``(batch, n, d)`` tensors using ``br`` x ``bc`` tiles.
 
@@ -68,6 +86,7 @@ def blockwise_forward(q, k, v, *, causal, softmax_scale, br, bc, renorm_each_blo
     return o, lse
 
 
+@without_autocast
 def blockwise_backward(q, k, v, o, do, lse, *, causal, softmax_scale, br, bc, dlse=None):
     """Gradients of ``sum(o * do) + sum(lse * dlse)`` with respect to ``q``, ``k`` and ``v``.
 

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import importlib
 import math
+import operator
 from dataclasses import dataclass
 
 import torch
@@ -45,6 +46,29 @@ def _validate(q, k, v):
         raise ValueError(f"q, k and v must be on the same device, got {q.device}, {k.device} and {v.device}")
 
 
+def _validate_scale(softmax_scale, head_dim) -> float:
+    if softmax_scale is None:
+        return head_dim**-0.5
+    if isinstance(softmax_scale, torch.Tensor) and softmax_scale.requires_grad and torch.is_grad_enabled():
+        raise ValueError("softmax_scale is a constant and gets no gradient; to learn it, pass q * scale and softmax_scale=1.0")
+    softmax_scale = float(softmax_scale)
+    if not math.isfinite(softmax_scale):
+        raise ValueError(f"softmax_scale must be finite, got {softmax_scale}")
+    return softmax_scale
+
+
+def _validate_tile(tile) -> tuple[int, int] | None:
+    if tile is None:
+        return None
+    try:
+        br, bc = (operator.index(size) for size in tile)
+    except (TypeError, ValueError):
+        br = bc = 0
+    if br <= 0 or bc <= 0:
+        raise ValueError(f"tile must be two positive integers (br, bc), got {tile!r}")
+    return br, bc
+
+
 def _tiles(q, tile, family) -> TileSpec:
     head_dim = q.shape[-1]
     if family != "triton":
@@ -73,9 +97,10 @@ def flash_attention(
         q, k, v: same shape, ``(batch, heads, n, d)`` or ``(batch * heads, n, d)``, in
             float32, float16 or bfloat16.
         variant: ``"fa1"``, ``"fa2"`` or ``"fa3"``. All three compute the same function.
-        softmax_scale: defaults to ``d ** -0.5``.
+        softmax_scale: a constant, by default ``d ** -0.5``. It gets no gradient.
         backend: ``"auto"``, ``"torch"``, ``"triton"``, ``"triton-interpreter"`` or ``"aten"``.
-        fp8: FA3 only. Simulate E4M3 inputs, which makes the result approximate.
+        fp8: FA3 only. Simulate E4M3 inputs, which makes the result approximate. The Hadamard
+            rotation is applied when ``d`` is a power of two; otherwise only block scaling is.
         tile: ``(br, bc)`` to override the default tile sizes, which depend on the backend.
         return_info: also return an :class:`AttentionInfo`.
 
@@ -88,31 +113,31 @@ def flash_attention(
     if fp8 and variant != "fa3":
         raise ValueError("fp8 applies to variant='fa3' only")
     _validate(q, k, v)
-    softmax_scale = q.shape[-1] ** -0.5 if softmax_scale is None else float(softmax_scale)
-    if not math.isfinite(softmax_scale):
-        raise ValueError(f"softmax_scale must be finite, got {softmax_scale}")
-    if tile is not None and not (len(tile) == 2 and all(isinstance(size, int) and size > 0 for size in tile)):
-        raise ValueError(f"tile must be two positive integers (br, bc), got {tile!r}")
+    softmax_scale = _validate_scale(softmax_scale, q.shape[-1])
+    tile = _validate_tile(tile)
 
     needs_grad = torch.is_grad_enabled() and any(t.requires_grad for t in (q, k, v))
-    chosen, reason = backends.select_backend(
-        backend,
-        variant=variant,
-        device_type=q.device.type,
-        dtype=q.dtype,
-        head_dim=q.shape[-1],
-        needs_grad=needs_grad,
-        fp8=fp8,
-        tile=tile,
-    )
+    # Triton compiles for and launches on PyTorch's current GPU, whatever GPU the inputs are
+    # on, so make that q's device. This does nothing for CPU and MPS tensors.
+    with torch.cuda.device_of(q):
+        chosen, reason = backends.select_backend(
+            backend,
+            variant=variant,
+            device_type=q.device.type,
+            dtype=q.dtype,
+            head_dim=q.shape[-1],
+            needs_grad=needs_grad,
+            fp8=fp8,
+            tile=tile,
+        )
 
-    family = "triton" if chosen.startswith("triton") else chosen
-    spec = _tiles(q, tile, family)
-    run = getattr(importlib.import_module(f"flashattention_lab.{variant}.{family}.impl"), f"{variant}_{family}")
-    flat = [t.flatten(0, 1) if t.dim() == 4 else t for t in (q, k, v)]
-    options = (fp8,) if variant == "fa3" and family == "torch" else ()
-    o, lse = run(*flat, causal, softmax_scale, spec, *options)
-    o, lse = o.reshape(q.shape), lse.reshape(q.shape[:-1])
+        family = "triton" if chosen.startswith("triton") else chosen
+        spec = _tiles(q, tile, family)
+        run = getattr(importlib.import_module(f"flashattention_lab.{variant}.{family}.impl"), f"{variant}_{family}")
+        flat = [t.flatten(0, 1) if t.dim() == 4 else t for t in (q, k, v)]
+        options = (fp8,) if variant == "fa3" and family == "torch" else ()
+        o, lse = run(*flat, causal, softmax_scale, spec, *options)
+        o, lse = o.reshape(q.shape), lse.reshape(q.shape[:-1])
 
     if not return_info:
         return o, lse

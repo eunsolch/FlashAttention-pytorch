@@ -147,3 +147,18 @@ def test_autograd_saves_no_attention_matrix():
     with torch.autograd.graph.saved_tensors_hooks(lambda t: saved.append(t.numel()) or t, lambda t: t):
         BlockwiseAttention.apply(*leaves, False, 32**-0.5, 64, 64, True)
     assert saved and max(saved) <= n * 32
+
+
+@pytest.mark.parametrize("autocast_dtype", [torch.bfloat16, torch.float16], ids=str)
+def test_autocast_does_not_lower_the_internal_precision(autocast_dtype):
+    """Mixed-precision training must not turn the float32 matmuls into 16-bit ones."""
+    leaves = [t.requires_grad_() for t in make_qkv((2, 129, 32))]
+    do = make_qkv((2, 129, 32), seed=1)[0]
+    with torch.autocast("cpu", dtype=autocast_dtype):
+        o, lse = BlockwiseAttention.apply(*leaves, True, 1.0, 64, 64, True)
+        (o * do).sum().backward()
+    expected_o, expected_lse = reference_forward(*leaves, causal=True, softmax_scale=1.0)
+    assert_output_close(o, expected_o, torch.float32)
+    assert_lse_close(lse, expected_lse)
+    for leaf, want in zip(leaves, reference_gradients(*leaves, do, causal=True, softmax_scale=1.0)):
+        assert_gradient_close(leaf.grad, want, torch.float32)
