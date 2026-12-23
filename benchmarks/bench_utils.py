@@ -22,6 +22,9 @@ import torch.nn.functional as F
 from torch.nn.attention import SDPBackend, sdpa_kernel
 
 from flashattention_lab import BackendUnavailableError, flash_attention
+from flashattention_lab.common.spec import TileSpec
+
+from .baseline import BASELINE_COMMIT, load_baseline
 
 DTYPES = {"fp32": torch.float32, "fp16": torch.float16, "bf16": torch.bfloat16}
 
@@ -49,6 +52,7 @@ class Config:
 def matrix(name: str, dtypes=("fp16", "bf16")) -> list[Config]:
     lengths, head_dims, batches = {
         "smoke": ((128, 512), (64,), (1,)),
+        "diagnostic": ((2048, 4096), (64, 128), (4,)),
         "full": ((128, 512, 1024, 2048, 4096), (64, 128), (1, 4)),
     }[name]
     return [
@@ -72,7 +76,7 @@ class Method:
     """``prepare(config, device)`` returns ``fn(q, k, v, causal, scale) -> (output, ran_as)``.
 
     ``ran_as`` may be None when it has to be found with the profiler. ``context`` is entered
-    once around the whole measurement, so its cost is not timed. ``strict`` methods
+    around each measurement but outside the timed region. ``strict`` methods
     must be accurate to the output dtype. PyTorch's own 16-bit paths round intermediate
     scores, so they are held to a looser bound that still catches a wrong mask.
     """
@@ -109,17 +113,50 @@ def _forced_sdpa(label, backend) -> Method:
     return Method(label, _sdpa, strict=False, context=lambda: sdpa_kernel([backend]))
 
 
-def _ours(variant, backend):
+def _ours(variant, backend, tile=None):
     def prepare(config, device):
         def fn(q, k, v, causal, scale):
             o, _, info = flash_attention(
-                q, k, v, variant=variant, causal=causal, softmax_scale=scale, backend=backend, return_info=True
+                q, k, v, variant=variant, causal=causal, softmax_scale=scale, backend=backend, tile=tile,
+                return_info=True,
             )
-            return o, info.backend
+            if info.backend != "triton":
+                return o, info.backend
+            return o, f"triton {TileSpec(info.br, info.bc, info.num_warps, info.chunk, info.widen)}"
 
         return fn
 
     return prepare
+
+
+def tile_method(spec: TileSpec) -> Method:
+    return Method(f"Triton FA1, {spec}", _ours("fa1", "triton", spec))
+
+
+def _baseline(config, device):
+    package = load_baseline()
+
+    def fn(q, k, v, causal, scale):
+        try:
+            o, _, info = package.flash_attention(
+                q, k, v, causal=causal, softmax_scale=scale, backend="triton", return_info=True
+            )
+        except package.BackendUnavailableError as exc:  # that version's own class
+            raise BackendUnavailableError(str(exc)) from exc
+        return o, f"triton {info.br}x{info.bc}, commit {BASELINE_COMMIT[:7]}"
+
+    return fn
+
+
+# (head_dim, dtype, causal) -> TileSpec, as chosen by benchmarks.tune on this GPU.
+TUNED_TILES: dict[tuple[int, str, bool], TileSpec] = {}
+
+
+def _optimized(config, device):
+    spec = TUNED_TILES.get((config.head_dim, config.dtype, config.causal))
+    if spec is None:
+        raise NotImplementedError("no tuned tile for this configuration; run benchmarks.tune and pass --tiles")
+    return _ours("fa1", "triton", spec)(config, device)
 
 
 METHODS = {
@@ -128,12 +165,14 @@ METHODS = {
     "sdpa_math": _forced_sdpa("SDPA, math", SDPBackend.MATH),
     "sdpa_mem_efficient": _forced_sdpa("SDPA, memory-efficient", SDPBackend.EFFICIENT_ATTENTION),
     "sdpa_flash": _forced_sdpa("SDPA, flash", SDPBackend.FLASH_ATTENTION),
+    "fa1_triton_baseline": Method("Triton FA1, baseline", _baseline),
+    "fa1_triton_opt": Method("Triton FA1, optimized", _optimized),
     "fa1_triton": Method("Triton FA1", _ours("fa1", "triton")),
     "fa2_triton": Method("Triton FA2", _ours("fa2", "triton")),
     "fa1_torch": Method("FA1 block-wise Python loop", _ours("fa1", "torch")),
     "fa1_aten": Method("FA1 block-wise C++/ATen loop", _ours("fa1", "aten")),
 }
-DEFAULT_METHODS = ["explicit", "sdpa", "sdpa_math", "sdpa_mem_efficient", "sdpa_flash", "fa1_triton", "fa2_triton"]
+DEFAULT_METHODS = ["explicit", "sdpa", "fa1_triton_baseline", "fa1_triton_opt"]
 
 # Operator names that show which kernel scaled_dot_product_attention dispatched to.
 _SDPA_KERNELS = {
@@ -195,19 +234,15 @@ def timed_ms(call, device: str, repeats: int = 1) -> float:
     return (time.perf_counter() - start) * 1e3 / repeats
 
 
-def measure_latency(call, device: str, *, warmup: int, samples: int, max_seconds: float) -> dict:
-    """Median latency and its spread, after warm-up.
+@dataclass(frozen=True)
+class Job:
+    """One call to time. ``context`` is entered around each sample, outside the timed region."""
 
-    Short calls are repeated so that each sample lasts at least about 2 ms, which keeps
-    timer and synchronisation overhead small. Sampling stops after ``max_seconds``, but
-    never before three samples.
-    """
-    for _ in range(warmup):
-        call()
-    repeats = max(1, min(1000, math.ceil(2.0 / max(timed_ms(call, device), 1e-3))))
-    values, deadline = [], time.perf_counter() + max_seconds
-    while len(values) < samples and (len(values) < 3 or time.perf_counter() < deadline):
-        values.append(timed_ms(call, device, repeats))
+    call: Callable
+    context: Callable = nullcontext
+
+
+def summarize_samples(values: list[float], repeats: int) -> dict:
     p25, median, p75 = statistics.quantiles(values, n=4, method="inclusive") if len(values) > 1 else values * 3
     return {
         "median_ms": median,
@@ -219,6 +254,78 @@ def measure_latency(call, device: str, *, warmup: int, samples: int, max_seconds
         "calls_per_sample": repeats,
         "samples_ms": values,
     }
+
+
+def measure_interleaved(jobs: dict[str, Job], device, *, warmup, samples, max_seconds, min_sample_ms=2.0):
+    """Time several calls in turn and return ``(results, failures)`` by name.
+
+    Every round takes one sample of each job, and the starting job rotates. A change in GPU
+    clock or temperature during the run therefore affects all of them, and does not look
+    like a difference between them.
+
+    Short calls are repeated so that a sample lasts at least ``min_sample_ms``, which keeps
+    timer and synchronisation overhead small. Sampling stops after ``max_seconds`` per job,
+    but not before three rounds.
+    """
+    active, repeats, failures = dict(jobs), {}, {}
+    values = {name: [] for name in jobs}
+
+    def attempt(name, action):
+        try:
+            with active[name].context():
+                return action()
+        except Exception as exc:  # returned to the caller, which records it
+            failures[name] = exc
+            del active[name]
+            return None
+
+    def warm_up(call):
+        for _ in range(warmup):
+            call()
+        return timed_ms(call, device)
+
+    for name, job in jobs.items():
+        once = attempt(name, lambda job=job: warm_up(job.call))
+        if once is not None:
+            repeats[name] = max(1, min(1000, math.ceil(min_sample_ms / max(once, 1e-3))))
+
+    deadline = time.perf_counter() + max_seconds * max(len(jobs), 1)
+    for number in range(samples):
+        if number >= 3 and time.perf_counter() > deadline:
+            break
+        names = list(active)
+        start = number % max(len(names), 1)
+        for name in names[start:] + names[:start]:
+            job = active[name]
+            sample = attempt(name, lambda job=job, name=name: timed_ms(job.call, device, repeats[name]))
+            if sample is not None:
+                values[name].append(sample)
+    return {name: summarize_samples(values[name], repeats[name]) for name in active}, failures
+
+
+def gpu_state(device: str) -> dict:
+    """Clock, temperature and power at this moment, or an empty dict if they are unavailable."""
+    if device != "cuda":
+        return {}
+    fields = ("clocks.sm", "clocks.mem", "temperature.gpu", "power.draw")
+    command = ["nvidia-smi", "-i", "0", f"--query-gpu={','.join(fields)}", "--format=csv,noheader,nounits"]
+    try:
+        line = subprocess.run(command, capture_output=True, text=True, timeout=10, check=True).stdout.strip()
+        numbers = [float(x) for x in line.split(",")]
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return {}
+    return dict(zip(("sm_clock_mhz", "memory_clock_mhz", "temperature_c", "power_w"), numbers))
+
+
+MEMORY_ALLOWANCE = 2**20
+
+
+def memory_regression(row: dict, baseline: dict) -> str | None:
+    """Why ``row`` breaks the memory requirement, or None. Speed may not be bought with memory."""
+    extra, reference = row.get("incremental_bytes"), baseline.get("incremental_bytes")
+    if extra is None or reference is None or extra <= reference + MEMORY_ALLOWANCE:
+        return None
+    return f"uses {(extra - reference) / 2**20:.2f} MiB more memory than the baseline"
 
 
 def measure_memory(call, device: str) -> dict:
@@ -335,6 +442,47 @@ def write_summary(rows: list[dict], path: Path) -> None:
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
+def write_comparison(rows: list[dict], path: Path) -> None:
+    """Baseline against optimized, next to PyTorch, with one line per configuration."""
+    groups: dict[Config, dict] = {}
+    for r in rows:
+        groups.setdefault(Config(**{f: r[f] for f in Config.__dataclass_fields__}), {})[r["method"]] = r
+
+    def ms(row):
+        if row is None:
+            return "not measured"
+        return f"{row['median_ms']:.3f}" if row["status"] == "ok" else row["status"]
+
+    def ratio(a, b, text):
+        both = a and b and a["status"] == b["status"] == "ok"
+        return text(a["median_ms"] / b["median_ms"]) if both else ""
+
+    lines = [
+        "| Config | Baseline ms | Optimized ms | Speed-up | SDPA ms | Optimized against SDPA | Explicit ms | Optimized tile |",
+        "|---|---|---|---|---|---|---|---|",
+    ]
+    gains = []
+    for config, found in groups.items():
+        base, best, sdpa, explicit = (found.get(m) for m in ("fa1_triton_baseline", "fa1_triton_opt", "sdpa", "explicit"))
+        if base is None and best is None:
+            continue
+        if base and best and base["status"] == best["status"] == "ok":
+            gains.append((config.seq_len, base["median_ms"] / best["median_ms"]))
+        cells = [
+            str(config), ms(base), ms(best), ratio(base, best, lambda x: f"{x:.2f}x"), ms(sdpa),
+            ratio(best, sdpa, lambda x: f"{x:.1f}x slower" if x >= 1 else f"{1 / x:.1f}x faster"), ms(explicit),
+            (best or {}).get("ran_as", "").removeprefix("triton "),
+        ]
+        lines.append("| " + " | ".join(cells) + " |")
+    if gains:
+        # Long sequences are what the kernel is for; short ones mostly time the launch.
+        shortest = min(2048, max(n for n, _ in gains))
+        middle = statistics.median(gain for n, gain in gains if n >= shortest)
+        lines += ["", f"Median speed-up over the baseline for n >= {shortest}: {middle:.2f}x."]
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
 def quiet_sdpa_warnings() -> None:
     """Forcing an unavailable SDPA kernel warns once per reason; the row records the failure."""
-    warnings.filterwarnings("ignore", message=".*(kernel not used because|attention requires|does not support).*")
+    for text in ("kernel not used because", "has been runtime disabled", "only supports gpu architectures"):
+        warnings.filterwarnings("ignore", message=f".*{text}.*")

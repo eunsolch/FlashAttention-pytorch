@@ -10,16 +10,17 @@ import xml.etree.ElementTree as ET
 from collections import Counter
 from pathlib import Path
 
-TRITON_METHODS = ["fa1_triton", "fa2_triton"]
+TRITON_METHODS = ["fa1_triton", "fa2_triton", "fa1_triton_baseline", "fa1_triton_opt"]
 
 
 def summarize(path: Path) -> dict:
     """Count passed, failed and skipped tests separately.
 
     Triton is excluded from the benchmarks unless at least one of its forward tests ran
-    and none failed. A missing report, or a suite that was skipped, is not evidence.
+    and none failed. A missing report, or a suite that was skipped, is not evidence. A
+    wrong tuning candidate excludes only the optimized method.
     """
-    counts, reasons, forward = Counter(), Counter(), Counter()
+    counts, reasons, forward, candidates = Counter(), Counter(), Counter(), Counter()
     failed_tests = []
     if Path(path).exists():
         for case in ET.parse(path).iter("testcase"):
@@ -32,15 +33,21 @@ def summarize(path: Path) -> dict:
             else:
                 outcome = "passed"
             counts[outcome] += 1
-            if "test_triton_forward" in f"{case.get('classname')}{case.get('name')}":
+            if case.get("name", "").startswith("test_tuning_candidates"):
+                candidates[outcome] += 1
+            elif "test_triton_forward" in f"{case.get('classname')}{case.get('name')}":
                 forward[outcome] += 1
+    if not forward["passed"] or forward["failed"]:
+        exclude = TRITON_METHODS
+    else:
+        exclude = ["fa1_triton_opt"] if candidates["failed"] else []
     return {
         "passed": counts["passed"],
         "failed": counts["failed"],
         "skipped": counts["skipped"],
         "skip_reasons": dict(reasons),
         "failed_tests": failed_tests,
-        "exclude": [] if forward["passed"] and not forward["failed"] else TRITON_METHODS,
+        "exclude": exclude,
     }
 
 

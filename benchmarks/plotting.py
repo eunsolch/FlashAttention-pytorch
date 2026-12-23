@@ -1,14 +1,30 @@
 """Draw figures from measured rows. Nothing here contains or accepts reference numbers."""
 from __future__ import annotations
 
+from dataclasses import dataclass
 from pathlib import Path
 
 from .bench_utils import METHODS
 
-# The three methods of the primary comparison. Three is also the most colours that stay
-# distinguishable for colour-blind readers across separate panels. Other methods are in
-# summary.md and results.csv.
-SERIES = {"explicit": ("#257de0", "o"), "sdpa": ("#f47230", "s"), "fa1_triton": ("#00b894", "^")}
+
+
+@dataclass(frozen=True)
+class Style:
+    color: str
+    marker: str
+    dashed: bool = False
+
+
+# Three colours is the most that stay distinguishable for colour-blind readers across
+# separate panels, so both versions of our kernel share one: the baseline is dashed with
+# hollow markers. Other methods are in summary.md and results.csv.
+SERIES = {
+    "explicit": Style("#257de0", "o"),
+    "sdpa": Style("#f47230", "s"),
+    "fa1_triton": Style("#00b894", "^"),
+    "fa1_triton_baseline": Style("#00b894", "v", dashed=True),
+    "fa1_triton_opt": Style("#00b894", "^"),
+}
 INK, MUTED, GRID = "#191919", "#666666", "#e4e4e4"
 DTYPE_NAMES = {"fp16": "float16", "bf16": "bfloat16", "fp32": "float32"}
 STATUS_TEXT = {
@@ -47,6 +63,7 @@ def missing_notes(rows, methods, **panel) -> list[str]:
 def _style(ax, lengths):
     ax.set_xscale("log", base=2)
     ax.set_yscale("log")
+    ax.set_xlim(lengths[0] / 1.3, lengths[-1] * 1.3)
     ax.set_xticks(lengths, [str(n) for n in lengths])
     ax.minorticks_off()
     ax.grid(True, color=GRID, linewidth=0.8)
@@ -77,7 +94,7 @@ def _figure(rows, dtype, metric, ylabel, title, path):
     for (i, causal), (j, (head_dim, batch)) in ((a, b) for a in enumerate(modes) for b in enumerate(columns)):
         ax, panel = axes[i][j], dict(dtype=dtype, head_dim=head_dim, batch=batch, causal=causal)
         _style(ax, lengths)
-        for method, (color, marker) in SERIES.items():
+        for method, style in SERIES.items():
             points = series_for(rows, method, metric=metric, **panel)
             if not points:
                 continue
@@ -88,8 +105,10 @@ def _figure(rows, dtype, metric, ylabel, title, path):
                 high = [p for _, p in series_for(rows, method, metric="p75_ms", **panel)]
                 errors = [[m - a for m, a in zip(y, low)], [b - m for m, b in zip(y, high)]]
             handles[method] = ax.errorbar(
-                x, y, yerr=errors, color=color, marker=marker, markersize=6, linewidth=2,
-                markeredgecolor="white", markeredgewidth=0.8, elinewidth=1, capsize=2,
+                x, y, yerr=errors, color=style.color, marker=style.marker, markersize=6, linewidth=2,
+                linestyle="--" if style.dashed else "-", markerfacecolor="white" if style.dashed else style.color,
+                markeredgecolor=style.color if style.dashed else "white", markeredgewidth=1.2 if style.dashed else 0.8,
+                elinewidth=1, capsize=2,
             )
         ax.set_title(
             f"{'Causal' if causal else 'Full'}, head dim {head_dim}, batch {batch}",

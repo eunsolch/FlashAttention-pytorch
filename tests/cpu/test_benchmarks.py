@@ -123,6 +123,12 @@ def test_sdpa_reports_the_kernel_it_used(tmp_path):
     assert ran["sdpa_math"] == "math" and ran["sdpa"] in {"math", "flash", "mem_efficient"}
 
 
+def test_baseline_and_optimized_share_a_colour_but_not_a_line_style():
+    styles = plotting.SERIES
+    assert styles["fa1_triton_baseline"].color == styles["fa1_triton_opt"].color
+    assert styles["fa1_triton_baseline"].dashed and not styles["fa1_triton_opt"].dashed
+
+
 def record(method, seq_len, median, *, gpu="Test GPU", status="ok", batch=1, dtype="fp16"):
     config = bu.Config(seq_len=seq_len, head_dim=64, batch=batch, heads=4, dtype=dtype, causal=False)
     row = {**config.as_dict(), "method": method, "status": status, "message": "", "gpu": gpu, "key": f"{method}{config}"}
@@ -135,6 +141,21 @@ def test_plot_series_never_mix_batches_or_dtypes():
     data = [record("explicit", 128, 1.0), record("explicit", 128, 9.0, batch=4), record("explicit", 128, 5.0, dtype="bf16")]
     series = plotting.series_for(data, "explicit", dtype="fp16", head_dim=64, batch=1, causal=False, metric="median_ms")
     assert series == [(128, 1.0)]
+
+
+def test_comparison_puts_both_versions_next_to_pytorch(tmp_path):
+    data = [record("fa1_triton_baseline", 512, 10.0), record("fa1_triton_opt", 512, 4.0), record("sdpa", 512, 1.0), record("explicit", 512, 2.0)]
+    data += [record("fa1_triton_baseline", 128, 1.0), record("fa1_triton_opt", 128, None, status="incorrect")]
+    bu.write_comparison(data, tmp_path / "comparison.md")
+    lines = (tmp_path / "comparison.md").read_text().splitlines()
+    row = next(line for line in lines if "n=512" in line)
+    assert "| 10.000 | 4.000 | 2.50x | 1.000 | 4.0x slower | 2.000 |" in row
+    assert "incorrect" in next(line for line in lines if "n=128" in line)
+    assert any("Median speed-up" in line and "2.50x" in line for line in lines)
+
+
+def test_diagnostic_matrix_is_small():
+    assert len(bu.matrix("diagnostic", ("fp16",))) == 8
 
 
 def test_plots_are_written_from_measured_rows_only(tmp_path):
@@ -199,17 +220,126 @@ def test_a_fatal_gpu_error_still_records_the_row_that_caused_it(tmp_path, monkey
     assert "illegal memory access" in (tmp_path / "summary.md").read_text()
 
 
-def test_forced_sdpa_kernel_is_selected_outside_the_timed_call(tmp_path, monkeypatch):
-    calls = []
-    original = bu.sdpa_kernel
+def test_samples_are_interleaved_between_methods():
+    """Clock and temperature drift must hit every method, not the one that happens to run last."""
+    order = []
+    jobs = {name: bu.Job(call=lambda name=name: order.append(name)) for name in ("a", "b", "c")}
+    results, failures = bu.measure_interleaved(jobs, "cpu", warmup=0, samples=6, max_seconds=5.0, min_sample_ms=0.0)
+    timed = order[-18:]  # one call per sample once calibration is done
+    rounds = [timed[i : i + 3] for i in range(0, 18, 3)]
+    assert all(sorted(r) == ["a", "b", "c"] for r in rounds)
+    assert len({tuple(r) for r in rounds}) == 3  # the starting method rotates
+    assert not failures and all(len(r["samples_ms"]) == 6 for r in results.values())
 
-    def counting(backends):
-        calls.append(backends)
-        return original(backends)
 
-    monkeypatch.setattr(bu, "sdpa_kernel", counting)
-    run_tiny(tmp_path, ["sdpa_math"], configs=TINY[:1])
-    assert rows(tmp_path)[0]["ran_as"] == "math" and len(calls) == 1
+def test_one_failing_method_does_not_stop_the_others():
+    calls = {"n": 0}
+
+    def fails_later():
+        calls["n"] += 1
+        if calls["n"] > 3:
+            raise torch.OutOfMemoryError("CUDA out of memory")
+
+    jobs = {"good": bu.Job(call=lambda: None), "bad": bu.Job(call=fails_later)}
+    results, failures = bu.measure_interleaved(jobs, "cpu", warmup=1, samples=5, max_seconds=5.0, min_sample_ms=0.0)
+    assert set(results) == {"good"} and isinstance(failures["bad"], torch.OutOfMemoryError)
+
+
+def test_forced_sdpa_kernel_is_selected_outside_the_timed_region(monkeypatch):
+    events = []
+
+    class Context:
+        def __enter__(self):
+            events.append("enter")
+
+        def __exit__(self, *args):
+            events.append("exit")
+
+    monkeypatch.setattr(bu, "timed_ms", lambda call, device, repeats=1: (events.append("time"), 1.0)[1])
+    bu.measure_interleaved({"a": bu.Job(call=lambda: None, context=Context)}, "cpu", warmup=0, samples=2, max_seconds=1.0)
+    assert events == ["enter", "time", "exit"] * (len(events) // 3) and len(events) == 9
+
+
+def test_a_configuration_is_measured_again_as_a_whole(tmp_path):
+    """Interleaving only helps if the methods being compared were sampled together."""
+    run_tiny(tmp_path, ["explicit"], configs=TINY[:1])
+    assert run_tiny(tmp_path, ["explicit", "fa1_torch"], configs=TINY[:1]) == 2
+    groups = {r["method"]: r["group"] for r in rows(tmp_path)}
+    assert groups["explicit"] == groups["fa1_torch"]
+    assert run_tiny(tmp_path, ["explicit", "fa1_torch"], configs=TINY[:1]) == 0
+
+
+def test_optimized_kernel_may_not_use_more_memory_than_the_baseline():
+    base = {"incremental_bytes": 8 * 2**20}
+    assert bu.memory_regression({"incremental_bytes": 9 * 2**20}, base) is None
+    assert "more memory" in bu.memory_regression({"incremental_bytes": 9 * 2**20 + 1}, base)
+    assert bu.memory_regression({"incremental_bytes": None}, base) is None
+
+
+def timing(median, spread=0.01):
+    return {"median_ms": median, "p25_ms": median * (1 - spread), "p75_ms": median * (1 + spread)}
+
+
+@pytest.mark.parametrize(
+    "candidates,expected",
+    [
+        ({"x": timing(5.0), "y": timing(4.0)}, "y"),
+        ({"x": timing(9.6)}, None),  # under 5% faster
+        ({"x": timing(8.0, spread=0.3)}, None),  # quartiles overlap with the baseline's
+        ({"x": timing(11.0)}, None),
+        ({}, None),
+    ],
+    ids=["fastest", "too-close", "too-noisy", "slower", "nothing-ran"],
+)
+def test_tuning_keeps_the_baseline_unless_the_gain_is_clear(candidates, expected):
+    from benchmarks.tune import choose
+
+    assert choose(timing(10.0), candidates) == expected
+
+
+def test_tuned_tiles_round_trip(tmp_path):
+    from benchmarks.tune import load_tiles, save_tiles
+    from flashattention_lab.common.spec import TileSpec
+
+    tiles = {(64, "fp16", True): TileSpec(64, 32, 4, chunk=8, widen=True)}
+    save_tiles(tmp_path / "tiles.json", tiles, {"gpu": "Test GPU"}, details=[])
+    assert load_tiles(tmp_path / "tiles.json") == tiles
+
+
+def test_optimized_method_needs_tuned_tiles(tmp_path):
+    run_tiny(tmp_path, ["fa1_triton_opt", "fa1_triton_baseline"], configs=TINY[:1])
+    status = {r["method"]: (r["status"], r["message"]) for r in rows(tmp_path)}
+    assert status["fa1_triton_opt"][0] == "unsupported" and "benchmarks.tune" in status["fa1_triton_opt"][1]
+    assert status["fa1_triton_baseline"][0] == "unsupported" and "CUDA" in status["fa1_triton_baseline"][1]
+
+
+@pytest.mark.parametrize(
+    "dtype,capability,triton,expected",
+    [
+        ("fp16", (7, 5), "3.8.0", False),
+        ("fp16", (7, 5), "3.2.0", True),
+        ("fp16", (8, 0), "3.8.0", True),
+        ("bf16", (8, 9), "3.9.0", True),
+        ("fp32", (8, 0), "3.8.0", False),
+        ("fp16", (7, 0), "3.2.0", False),
+    ],
+)
+def test_which_candidates_apply(dtype, capability, triton, expected):
+    from benchmarks.tune import uses_tensor_cores
+
+    assert uses_tensor_cores(dtype, capability, triton) is expected
+
+
+def test_sdpa_probe_warnings_are_silenced():
+    import warnings
+
+    with warnings.catch_warnings(record=True) as seen:
+        warnings.simplefilter("always")
+        bu.quiet_sdpa_warnings()
+        warnings.warn("Memory Efficient attention has been runtime disabled. (Triggered internally at x)")
+        warnings.warn("Flash attention only supports gpu architectures in the range [sm80, sm121].")
+        warnings.warn("something else")
+    assert [str(w.message) for w in seen] == ["something else"]
 
 
 def test_quick_check_fails_when_triton_cannot_run():
