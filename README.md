@@ -113,7 +113,7 @@ Each level catches something different:
 |---|---|---|
 | `cpu` | The algorithm matches dense float64 attention, forward and backward | anything about GPU kernels |
 | `triton_interpreter` | The Triton source indexes, masks and accumulates correctly | that it compiles, or GPU behaviour |
-| `triton_compile` | Every shipped configuration compiles for T4 and Ampere and fits in shared memory | that results are right |
+| `triton_compile` | Every default tile configuration compiles for T4 and Ampere and fits in shared memory | that results are right |
 | `gpu` | The compiled kernel is correct on a real GPU | speed |
 
 A skipped GPU test is not a pass. Tolerances come from the output dtype: `1e-5` for float32 and two machine epsilons for 16-bit types ([tests/tolerances.py](tests/tolerances.py)).
@@ -127,11 +127,11 @@ python -m benchmarks.run --matrix full  --out benchmarks/results/full --plots
 
 On a GPU, use the [Colab notebook](notebooks/flashattention_colab.ipynb), which runs the GPU tests first.
 
-- **Compared:** explicit PyTorch attention, SDPA with its default kernel and with each kernel forced, and the Triton FA1 and FA2 kernels. All get the same tensors under `inference_mode`.
+- **Compared:** explicit PyTorch attention, SDPA with its default kernel and with the math, memory-efficient and flash kernels forced, and the Triton FA1 and FA2 kernels. All get the same tensors under `inference_mode`.
 - **Matrix:** sequence lengths 128 to 4096, head dimensions 64 and 128, batch sizes 1 and 4, 4 heads, float16 and bfloat16, with and without a causal mask.
 - **Correctness first:** a method is compared with a float64 reference before it is timed, and is dropped if it is wrong.
-- **Timing:** median and interquartile range of synchronised samples after warm-up. The first call, which includes compilation, is reported separately.
-- **Memory:** peak bytes from PyTorch's allocator. This is not memory traffic, which is what FlashAttention reduces and which this project does not measure.
+- **Timing:** median and interquartile range of synchronised samples after warm-up. Compilation is timed separately, in the first call each kernel variant makes.
+- **Memory:** the allocator's peak during one call, in total and above what was allocated before it. This is not memory traffic, which is what FlashAttention reduces and which this project does not measure.
 - **Record keeping:** the commit, GPU, driver and library versions are saved. Unsupported, out-of-memory, incorrect and failed configurations are kept as rows. Interrupted runs resume.
 
 The Triton kernels also return the log-sum-exp, which the other methods do not compute.
@@ -140,7 +140,7 @@ The Triton kernels also return the log-sum-exp, which the other methods do not c
 
 - The Triton kernels have not run on a GPU yet.
 - The Triton backend is forward-only. Under `backend="auto"`, inputs that need gradients use PyTorch instead.
-- Head dimensions for Triton: 16, 32, 64, 128 or 256.
+- Head dimensions for Triton: 16, 32, 64, 128 or 256 (up to 128 for the experimental backward kernel).
 - `q`, `k` and `v` must have the same shape. There is no dropout, padding mask or KV cache.
 - The PyTorch and C++ versions show the algorithm. They launch many small operations per tile and are not meant to be fast.
 - FP8 is simulated: inputs are rounded to E4M3 and the computation runs in float32.

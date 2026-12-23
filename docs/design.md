@@ -12,7 +12,7 @@ Both papers compute the same function. In this repository they are one implement
 | Parallel over sequence length | no | yes | yes, one work-group per query tile |
 | Splitting work between warps | by key | by query | left to the Triton compiler |
 
-The last three rows mean that the FA1 kernel here is FlashAttention's recurrence inside FlashAttention-2's loop structure. A benchmark of FA1 against FA2 in this repository measures the cost of the extra divisions and nothing else. It does not reproduce the speed-up reported in the FlashAttention-2 paper.
+The loop order, saved statistics and parallelism rows mean that the FA1 kernel here is FlashAttention's recurrence inside FlashAttention-2's loop structure. A benchmark of FA1 against FA2 in this repository measures the cost of the extra divisions and nothing else. It does not reproduce the speed-up reported in the FlashAttention-2 paper.
 
 One detail matters numerically. The FA1 update is written as `(e*l/l')*o + (p @ v)/l'` rather than `(e*l*o + p @ v)/l'`. They are equal on paper, but in the second form the numerator grows with the sequence length.
 
@@ -28,8 +28,8 @@ Triton has no `break` or `continue`. The causal early exit is therefore part of 
 
 ## Precision
 
-- Scores, the running statistics and the output accumulate in float32. The output is rounded once, to the input dtype.
-- 16-bit inputs are multiplied in their own dtype with float32 accumulation, so tensor cores can be used where the GPU has them.
+- Scores, the running statistics and the output accumulate in float32, and the result is rounded to the input dtype. This holds inside `torch.autocast` too.
+- In the Triton kernel, 16-bit inputs are multiplied in their own dtype with float32 accumulation, so tensor cores can be used where the GPU has them. For the product with `V` the softmax weights are first rounded to that dtype. The running sum uses the unrounded weights. The PyTorch and C++ versions multiply in float32 throughout.
 - For float32 inputs Triton's default is TF32, which keeps 10 fraction bits. The kernels request IEEE products instead.
 - Element offsets are 64-bit. In float16, 2^31 elements is only 4 GB.
 
@@ -46,7 +46,9 @@ Shared memory reported by the compiler for the forward kernel (Triton 3.8.0):
 | sm_75 | float16 | 128 | not measured | 64 KB | 32 KB | 32x32 |
 | sm_80 | float16 | 64 | 32 KB | 16 KB | not measured | 128x128 |
 
-`tests/triton_compile` compiles every shipped configuration and fails if one no longer fits. These sizes were chosen to fit. They have not been tuned for speed, which needs a GPU.
+`tests/triton_compile` compiles every default configuration, for each supported head dimension, dtype and mask, and fails if one no longer fits. The experimental backward kernel needs more memory per tile. It uses smaller tiles and stops at head dimension 128, because 256 does not fit even with 16x16.
+
+These sizes were chosen to fit. They have not been tuned for speed, which needs a GPU.
 
 ## What the official kernels have and this does not
 
@@ -63,7 +65,7 @@ Shared memory reported by the compiler for the forward kernel (Triton 3.8.0):
 | Native FP8 matrix products | no |
 | Random-sign Hadamard rotation and block scaling before quantisation | simulated, in PyTorch |
 
-The FA3 Triton backend is the FA2 kernel under another name, kept so that the three APIs match. The FP8 simulation rounds `q`, `k` and `v` to E4M3 with one scale per tile and then computes in float32. It shows the size of the rounding error. It is not faster and saves no memory.
+The FA3 Triton backend is the FA2 kernel under another name, kept so that the three APIs match. The FP8 simulation rounds `q`, `k` and `v` to E4M3 with one scale per tile and then computes in float32. It shows the size of the rounding error. It is not faster and saves no memory. The rotation needs a head dimension that is a power of two; for others it is skipped and only the block scaling applies.
 
 ## Backends
 
