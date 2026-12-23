@@ -8,7 +8,7 @@ from dataclasses import dataclass
 import torch
 
 from . import backends
-from .common.spec import TileSpec, pick_tiles
+from .common.spec import TileSpec, pick_tiles, pick_triton_tiles, triton_spec
 
 VARIANTS = ("fa1", "fa2", "fa3")
 DTYPES = (torch.float32, torch.float16, torch.bfloat16)
@@ -45,6 +45,15 @@ def _validate(q, k, v):
         raise ValueError(f"q, k and v must be on the same device, got {q.device}, {k.device} and {v.device}")
 
 
+def _tiles(q, tile, family) -> TileSpec:
+    head_dim = q.shape[-1]
+    if family != "triton":
+        return pick_tiles(head_dim) if tile is None else TileSpec(*tile)
+    if tile is not None:
+        return triton_spec(*tile, head_dim)
+    return pick_triton_tiles(head_dim, q.dtype, torch.cuda.get_device_capability(q.device) if q.is_cuda else None)
+
+
 def flash_attention(
     q,
     k,
@@ -67,7 +76,7 @@ def flash_attention(
         softmax_scale: defaults to ``d ** -0.5``.
         backend: ``"auto"``, ``"torch"``, ``"triton"``, ``"triton-interpreter"`` or ``"aten"``.
         fp8: FA3 only. Simulate E4M3 inputs, which makes the result approximate.
-        tile: ``(br, bc)`` to override the default tile sizes.
+        tile: ``(br, bc)`` to override the default tile sizes, which depend on the backend.
         return_info: also return an :class:`AttentionInfo`.
 
     Returns:
@@ -82,11 +91,7 @@ def flash_attention(
     softmax_scale = q.shape[-1] ** -0.5 if softmax_scale is None else float(softmax_scale)
     if not math.isfinite(softmax_scale):
         raise ValueError(f"softmax_scale must be finite, got {softmax_scale}")
-    if tile is None:
-        spec = pick_tiles(q.shape[-1])
-    elif len(tile) == 2 and all(isinstance(size, int) and size > 0 for size in tile):
-        spec = TileSpec(*tile)
-    else:
+    if tile is not None and not (len(tile) == 2 and all(isinstance(size, int) and size > 0 for size in tile)):
         raise ValueError(f"tile must be two positive integers (br, bc), got {tile!r}")
 
     needs_grad = torch.is_grad_enabled() and any(t.requires_grad for t in (q, k, v))
@@ -98,10 +103,11 @@ def flash_attention(
         head_dim=q.shape[-1],
         needs_grad=needs_grad,
         fp8=fp8,
-        tile=(spec.br, spec.bc),
+        tile=tile,
     )
 
     family = "triton" if chosen.startswith("triton") else chosen
+    spec = _tiles(q, tile, family)
     run = getattr(importlib.import_module(f"flashattention_lab.{variant}.{family}.impl"), f"{variant}_{family}")
     flat = [t.flatten(0, 1) if t.dim() == 4 else t for t in (q, k, v)]
     options = (fp8,) if variant == "fa3" and family == "torch" else ()
