@@ -39,7 +39,7 @@ def test_measured_rows_have_the_required_fields(tmp_path):
     for r in results:
         assert r["status"] == "ok", r
         assert 0 < r["p25_ms"] <= r["median_ms"] <= r["p75_ms"] and len(r["samples_ms"]) == 3
-        assert r["first_call_ms"] > 0 and r["stdev_ms"] >= 0
+        assert r["first_call_ms"] > 0 and r["compile_and_first_call_ms"] > 0 and r["stdev_ms"] >= 0
         assert r["max_abs_error"] < 1e-4 and r["relative_error"] < 1e-5
         assert r["ran_as"] and r["commit"] and r["torch"] == torch.__version__
     assert {r["ran_as"] for r in results if r["method"] == "fa1_torch"} == {"torch"}
@@ -172,3 +172,48 @@ def test_command_line_end_to_end(tmp_path):
 )
 def test_a_missing_sdpa_kernel_is_unsupported_not_an_error(message):
     assert bu.classify_failure(RuntimeError(message)) == ("unsupported", message)
+
+
+def test_reports_leave_out_rows_from_another_commit_or_gpu(tmp_path):
+    """Results resumed from an older zip stay in the file but not in the tables or figures."""
+    run_tiny(tmp_path, ["explicit"], configs=TINY[:1])
+    old = {**rows(tmp_path)[0], "commit": "0" * 40, "key": "old", "median_ms": 123456.0}
+    bu.ResultStore(tmp_path / "results.jsonl").append(old)
+    assert run_tiny(tmp_path, ["explicit"], configs=TINY[:1]) == 0
+    assert len(rows(tmp_path)) == 2 and len(bu.current_rows(tmp_path)) == 1
+    assert "123456" not in (tmp_path / "summary.md").read_text() + (tmp_path / "results.csv").read_text()
+
+
+def test_a_fatal_gpu_error_still_records_the_row_that_caused_it(tmp_path, monkeypatch):
+    def fn(q, k, v, causal, scale):
+        raise RuntimeError("illegal memory access")
+
+    def release(device):
+        raise RuntimeError("CUDA context is broken")
+
+    fake_method(monkeypatch, "crash", fn)
+    monkeypatch.setattr(run, "release", release)
+    with pytest.raises(RuntimeError, match="crash.*--exclude"):
+        run_tiny(tmp_path, ["crash", "explicit"], configs=TINY[:1])
+    assert [r["method"] for r in rows(tmp_path)] == ["crash"]
+    assert "illegal memory access" in (tmp_path / "summary.md").read_text()
+
+
+def test_forced_sdpa_kernel_is_selected_outside_the_timed_call(tmp_path, monkeypatch):
+    calls = []
+    original = bu.sdpa_kernel
+
+    def counting(backends):
+        calls.append(backends)
+        return original(backends)
+
+    monkeypatch.setattr(bu, "sdpa_kernel", counting)
+    run_tiny(tmp_path, ["sdpa_math"], configs=TINY[:1])
+    assert rows(tmp_path)[0]["ran_as"] == "math" and len(calls) == 1
+
+
+def test_quick_check_fails_when_triton_cannot_run():
+    result = subprocess.run([sys.executable, "-m", "benchmarks.quick_check"], cwd=REPO, capture_output=True, text=True)
+    if torch.cuda.is_available():
+        pytest.skip("checks the path without a GPU")
+    assert result.returncode == 1 and "needs CUDA tensors" in result.stdout

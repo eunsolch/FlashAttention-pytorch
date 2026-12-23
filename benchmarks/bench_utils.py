@@ -11,7 +11,9 @@ import statistics
 import subprocess
 import time
 import warnings
+from collections import Counter
 from collections.abc import Callable
+from contextlib import nullcontext
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
@@ -69,7 +71,8 @@ def make_inputs(config: Config, device: str, seq_len=None, batch=None):
 class Method:
     """``prepare(config, device)`` returns ``fn(q, k, v, causal, scale) -> (output, ran_as)``.
 
-    ``ran_as`` may be None when it has to be found with the profiler. ``strict`` methods
+    ``ran_as`` may be None when it has to be found with the profiler. ``context`` is entered
+    once around the whole measurement, so its cost is not timed. ``strict`` methods
     must be accurate to the output dtype. PyTorch's own 16-bit paths round intermediate
     scores, so they are held to a looser bound that still catches a wrong mask.
     """
@@ -77,6 +80,7 @@ class Method:
     label: str
     prepare: Callable
     strict: bool = True
+    context: Callable = nullcontext
 
 
 def _explicit(config, device):
@@ -94,17 +98,15 @@ def _explicit(config, device):
     return fn
 
 
-def _sdpa(*backends):
-    def prepare(config, device):
-        def fn(q, k, v, causal, scale):
-            if not backends:
-                return F.scaled_dot_product_attention(q, k, v, is_causal=causal, scale=scale), None
-            with sdpa_kernel(list(backends)):
-                return F.scaled_dot_product_attention(q, k, v, is_causal=causal, scale=scale), None
+def _sdpa(config, device):
+    def fn(q, k, v, causal, scale):
+        return F.scaled_dot_product_attention(q, k, v, is_causal=causal, scale=scale), None
 
-        return fn
+    return fn
 
-    return prepare
+
+def _forced_sdpa(label, backend) -> Method:
+    return Method(label, _sdpa, strict=False, context=lambda: sdpa_kernel([backend]))
 
 
 def _ours(variant, backend):
@@ -122,10 +124,10 @@ def _ours(variant, backend):
 
 METHODS = {
     "explicit": Method("Explicit PyTorch", _explicit, strict=False),
-    "sdpa": Method("PyTorch SDPA", _sdpa(), strict=False),
-    "sdpa_math": Method("SDPA, math", _sdpa(SDPBackend.MATH), strict=False),
-    "sdpa_mem_efficient": Method("SDPA, memory-efficient", _sdpa(SDPBackend.EFFICIENT_ATTENTION), strict=False),
-    "sdpa_flash": Method("SDPA, flash", _sdpa(SDPBackend.FLASH_ATTENTION), strict=False),
+    "sdpa": Method("PyTorch SDPA", _sdpa, strict=False),
+    "sdpa_math": _forced_sdpa("SDPA, math", SDPBackend.MATH),
+    "sdpa_mem_efficient": _forced_sdpa("SDPA, memory-efficient", SDPBackend.EFFICIENT_ATTENTION),
+    "sdpa_flash": _forced_sdpa("SDPA, flash", SDPBackend.FLASH_ATTENTION),
     "fa1_triton": Method("Triton FA1", _ours("fa1", "triton")),
     "fa2_triton": Method("Triton FA2", _ours("fa2", "triton")),
     "fa1_torch": Method("FA1 block-wise Python loop", _ours("fa1", "torch")),
@@ -200,7 +202,6 @@ def measure_latency(call, device: str, *, warmup: int, samples: int, max_seconds
     timer and synchronisation overhead small. Sampling stops after ``max_seconds``, but
     never before three samples.
     """
-    first = timed_ms(call, device)
     for _ in range(warmup):
         call()
     repeats = max(1, min(1000, math.ceil(2.0 / max(timed_ms(call, device), 1e-3))))
@@ -209,7 +210,6 @@ def measure_latency(call, device: str, *, warmup: int, samples: int, max_seconds
         values.append(timed_ms(call, device, repeats))
     p25, median, p75 = statistics.quantiles(values, n=4, method="inclusive") if len(values) > 1 else values * 3
     return {
-        "first_call_ms": first,
         "median_ms": median,
         "p25_ms": p25,
         "p75_ms": p75,
@@ -224,7 +224,8 @@ def measure_latency(call, device: str, *, warmup: int, samples: int, max_seconds
 def measure_memory(call, device: str) -> dict:
     """PyTorch allocator peak during one call, in total and above what was allocated before.
 
-    This is allocated memory. It is not memory traffic, and it leaves out memory that the
+    The total includes the inputs, and for explicit attention its prebuilt causal mask. This
+    is allocated memory. It is not memory traffic, and it leaves out memory that the
     CUDA context and driver use.
     """
     if device != "cuda":
@@ -285,6 +286,19 @@ class ResultStore:
             os.fsync(f.fileno())
 
 
+def matches(row: dict, identity: dict) -> bool:
+    return all(row.get(field) == value for field, value in identity.items())
+
+
+def current_rows(out: Path) -> list[dict]:
+    """Rows measured with the commit, GPU, versions and settings of the last run in ``out``.
+
+    Rows from other runs stay in ``results.jsonl`` but are never tabulated or plotted together.
+    """
+    identity = json.loads((Path(out) / "env.json").read_text(encoding="utf-8"))["benchmark"]
+    return [row for row in ResultStore(Path(out) / "results.jsonl").latest() if matches(row, identity)]
+
+
 def write_csv(rows: list[dict], path: Path) -> None:
     columns = list(dict.fromkeys(c for r in rows for c in r if c not in ("samples_ms", "key")))
     with path.open("w", newline="", encoding="utf-8") as f:
@@ -295,7 +309,10 @@ def write_csv(rows: list[dict], path: Path) -> None:
 
 def write_summary(rows: list[dict], path: Path) -> None:
     """A Markdown table of every row, including the ones that did not produce a timing."""
+    counts = Counter(r["status"] for r in rows)
     lines = [
+        "Rows: " + ", ".join(f"{count} {status}" for status, count in sorted(counts.items())),
+        "",
         "| Method | Ran as | Config | Status | Median ms | IQR ms | Extra memory MiB | Max abs error | Relative error |",
         "|---|---|---|---|---|---|---|---|---|",
     ]

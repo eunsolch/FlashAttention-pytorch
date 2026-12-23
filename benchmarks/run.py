@@ -50,7 +50,8 @@ def check(method, dtype, output, expected, where) -> dict:
 def run_gate(method, fn, config, device) -> float:
     """Check short sequences first. Returns the time of the very first call, in ms.
 
-    That first call includes compiling the Triton kernel, which later calls reuse.
+    That first call includes compiling the Triton kernel, which later calls reuse for every
+    sequence length.
     """
     scale, first = config.head_dim**-0.5, None
     for n in GATE_LENGTHS:
@@ -64,25 +65,35 @@ def run_gate(method, fn, config, device) -> float:
 
 
 def measure(method, config, device, inputs, reference, gates, settings) -> dict:
+    with method.context():
+        return _measure(method, config, device, inputs, reference, gates, settings)
+
+
+def _measure(method, config, device, inputs, reference, gates, settings) -> dict:
     fn = method.prepare(config, device)
     gate = (method.label, config.head_dim, config.dtype, config.causal)
     if gate not in gates:
         gates[gate] = run_gate(method, fn, config, device)
 
     scale = config.head_dim**-0.5
-    output, ran_as = fn(*inputs, config.causal, scale)
-    if reference[0] is None:
-        reference[0] = dense_reference(*inputs, causal=config.causal, softmax_scale=scale)[0]
-    error = check(method, config.dtype, output, reference[0], f"n={config.seq_len}")
-    del output
 
     def call():
         return fn(*inputs, config.causal, scale)
 
+    result = []
+    first = bu.timed_ms(lambda: result.append(call()), device)
+    output, ran_as = result.pop()
+    if reference[0] is None:
+        # Kept on the CPU, so that it does not count towards any method's peak GPU memory.
+        reference[0] = dense_reference(*inputs, causal=config.causal, softmax_scale=scale)[0].cpu()
+    error = check(method, config.dtype, output, reference[0], f"n={config.seq_len}")
+    del output
+
     ran_as = ran_as or bu.identify_sdpa_kernel(call)
     return {
         "ran_as": ran_as,
-        "compile_and_first_call_ms": gates[gate],
+        "compile_and_first_call_ms": gates[gate],  # at n=33, once per kernel variant
+        "first_call_ms": first,  # at this length, already compiled
         **error,
         **bu.measure_latency(call, device, **settings),
         **bu.measure_memory(call, device),
@@ -119,9 +130,18 @@ def run_benchmarks(configs, methods, out, *, device, warmup, samples, max_second
     finished = {row["key"]: row for row in store.latest()}
     stopped = dict(excluded or {})
     for row in finished.values():
-        if row["status"] == "incorrect" and all(row.get(f) == value for f, value in identity.items()):
+        if row["status"] == "incorrect" and bu.matches(row, identity):
             stopped.setdefault(row["method"], f"stopped: {row['message']}")
 
+    try:
+        return _run_rows(configs, methods, store, finished, stopped, identity, device, settings, log)
+    finally:  # also after a crash or an interruption, so the tables match the rows on disk
+        rows = bu.current_rows(out)
+        bu.write_csv(rows, out / "results.csv")
+        bu.write_summary(rows, out / "summary.md")
+
+
+def _run_rows(configs, methods, store, finished, stopped, identity, device, settings, log) -> int:
     executed, gates = 0, {}
     for number, config in enumerate(configs, 1):
         inputs, reference = None, [None]
@@ -149,17 +169,19 @@ def run_benchmarks(configs, methods, out, *, device, warmup, samples, max_second
                 except Exception as exc:  # recorded, never hidden: see the status and message
                     status, message = bu.classify_failure(exc)
                     row |= {"status": status, "message": message}
-                # Outside the handler, so the traceback no longer keeps tensors alive.
-                release(device)
             row["timestamp"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
             store.append(row)
             shown = f"{row['median_ms']:.3f} ms, {row['ran_as']}" if row["status"] == "ok" else row["message"].splitlines()[0]
             log(f"[{number}/{len(configs)}] {config} {name}: {row['status']} ({shown[:150]})")
+            try:
+                # Outside the handler above, so its traceback no longer keeps tensors alive.
+                release(device)
+            except RuntimeError as exc:
+                raise RuntimeError(
+                    f"the GPU is unusable after running {name} on {config}: {exc}. "
+                    f"The row was saved. To continue without this method, rerun with --exclude {name}"
+                ) from exc
         del inputs, reference
-
-    rows = store.latest()
-    bu.write_csv(rows, out / "results.csv")
-    bu.write_summary(rows, out / "summary.md")
     return executed
 
 
@@ -200,7 +222,7 @@ def main(argv=None) -> None:
     if args.plots:
         from .plotting import write_figures
 
-        for path in write_figures(bu.ResultStore(args.out / "results.jsonl").latest(), args.out):
+        for path in write_figures(bu.current_rows(args.out), args.out):
             print(f"wrote {path}")
 
 
