@@ -1,1 +1,1 @@
-"""PyTorch reference implementation for FlashAttention-1."""
+"""Tiled PyTorch implementation of FlashAttention-1."""
