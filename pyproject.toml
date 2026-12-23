@@ -9,6 +9,7 @@ description = "Tested reference implementations of the FlashAttention algorithms
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
+authors = [{ name = "Eunsol Choi" }]
 requires-python = ">=3.11"
 keywords = ["attention", "flashattention", "pytorch", "triton", "gpu"]
 classifiers = [
@@ -18,6 +19,9 @@ classifiers = [
   "Topic :: Scientific/Engineering :: Artificial Intelligence",
 ]
 dependencies = ["torch>=2.14", "numpy"]
+
+[project.urls]
+Repository = "https://github.com/eunsolch/FlashAttention-pytorch"
 
 [project.optional-dependencies]
 triton = ["triton>=3.8,<3.10; platform_system == 'Linux'"]
