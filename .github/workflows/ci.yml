@@ -1,0 +1,95 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  PIP_DISABLE_PIP_VERSION_CHECK: "1"
+
+jobs:
+  cpu:
+    name: CPU tests (Python ${{ matrix.python }}, torch ${{ matrix.torch }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { python: "3.11", torch: "2.14.1" }
+          - { python: "3.13", torch: "2.16.0" }
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Install from a clean environment
+        run: |
+          pip install --index-url https://download.pytorch.org/whl/cpu torch==${{ matrix.torch }}
+          pip install ".[test]"
+      - name: Use the installed package outside the repository
+        working-directory: ${{ runner.temp }}
+        run: |
+          python - <<'PY'
+          import torch
+          from flashattention_lab import flash_attention
+          q = torch.randn(1, 2, 65, 32)
+          print(flash_attention(q, q, q, causal=True, return_info=True)[2])
+          PY
+          python -m flashattention_lab.env
+      - name: Test
+        run: python -m pytest -q
+
+  extension:
+    name: C++ extension
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+      - name: Build
+        run: |
+          pip install --index-url https://download.pytorch.org/whl/cpu torch==2.14.1
+          pip install numpy pytest "setuptools>=77"
+          FLASHATTENTION_BUILD_EXT=1 pip install --no-build-isolation --no-deps -e .
+      - name: Test
+        env:
+          FLASHATTENTION_REQUIRE_EXT: "1"
+        run: python -m pytest -q tests/cpu/test_aten.py
+
+  triton:
+    # No GPU here: the kernels run in Triton's CPU interpreter, and are compiled for real
+    # GPU targets without being executed. Neither is a GPU validation.
+    name: Triton ${{ matrix.triton }} without a GPU
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { triton: "3.8.0", torch: "2.14.1" }
+          - { triton: "3.9.0", torch: "2.16.0" }
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+      - name: Install
+        run: |
+          pip install --index-url https://download.pytorch.org/whl/cpu torch==${{ matrix.torch }}
+          pip install numpy pytest triton==${{ matrix.triton }}
+      - name: Run the kernels in the interpreter
+        env:
+          TRITON_INTERPRET: "1"
+        run: python -m pytest -q tests/triton_interpreter
+      - name: Compile the kernels for sm_75 and sm_80
+        run: python -m pytest -q tests/triton_compile
