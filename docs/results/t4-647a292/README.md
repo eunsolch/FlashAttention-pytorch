@@ -20,4 +20,6 @@ Of the skipped tests, 105 need native bfloat16. The other 8 need the C++ extensi
 
 The Colab archive these came from has SHA-256 `e395a36e39caac6471236258f13d0dad63930824e6e269b63c8c08f8bf4ae981`. The only change is that the runtime's random host name was removed from `gpu-tests.xml`.
 
+The methods were timed one after another, and GPU clocks were not recorded. The rows `sdpa` and `sdpa_mem_efficient` ran the same kernel on the same inputs and differ by up to 1.6 times below length 4096 and by less than 7% at 4096, which shows the size of the drift.
+
 To repeat the run, open the [notebook at this commit](https://colab.research.google.com/github/eunsolch/FlashAttention-pytorch/blob/647a292944fe6105aac5af2ad476ec3c70d2a05b/notebooks/flashattention_colab.ipynb) and set `REF` to `647a292944fe6105aac5af2ad476ec3c70d2a05b`.

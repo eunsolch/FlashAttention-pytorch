@@ -15,8 +15,8 @@ This is a learning and engineering project. It is not a replacement for the [off
 | FA2, Triton | yes | no | verified on a Tesla T4 in float16 and float32 |
 | FA3, Triton | same kernel as FA2 | no | verified on a Tesla T4 in float16 and float32 |
 | FA1, Triton, optimized settings | yes | no | CPU interpreter; compiles for sm_75 and sm_80; **not yet timed on a GPU** |
-| FA1, FA2, FA3, PyTorch | yes | yes | tested on CPU, Apple MPS and a Tesla T4 |
-| FA3 with simulated FP8, PyTorch | yes | no | tested on CPU and Apple MPS |
+| FA1, FA2, FA3, PyTorch | yes | yes | tested on CPU, Apple MPS and a Tesla T4 (FA1) |
+| FA3 with simulated FP8, PyTorch | yes | no | tested on CPU, Apple MPS and a Tesla T4 |
 | FA1, FA2, FA3, C++/ATen | yes | yes | tested on CPU, Apple MPS and a Tesla T4 (FA1) |
 
 There is **no hand-written CUDA kernel** in this repository. The C++ extension is host code that calls ATen operations.
@@ -51,7 +51,9 @@ Memory allocated by one forward call, same configuration, full attention:
 
 ![Forward latency against sequence length on a Tesla T4](docs/performance/baseline_latency_fp16.png)
 
-**Why it is slow, and what is being done.** SDPA reaches 12.7 TFLOP/s on this card and the Triton kernel 1.3 at best, so the GPU is not the limit. [docs/performance.md](docs/performance.md) traces the gap to the compiler, which no longer uses a T4's tensor cores, and to register spills and tile settings in this kernel. Settings that remove the spills are implemented and checked for correctness, but have not been timed yet, so they are not the default.
+This run timed the methods one after another. Two sets of rows that ran the same SDPA kernel differ by up to 1.6 times below length 4096 and by less than 7% at 4096, possibly because of clock changes, which were not recorded. Later runs sample the methods in turn.
+
+**Why it is slow, and what is being done.** SDPA reaches 12.6 TFLOP/s on this card and the Triton kernel 1.3 at best, so the GPU is not the limit. [docs/performance.md](docs/performance.md) examines the likely causes: the compiler no longer uses a T4's tensor cores, and with the current settings only one block of threads fits on each of the GPU's processors. Settings that let several blocks share a processor are implemented and checked for correctness, but have not been timed yet, so they are not the default.
 
 Raw samples, environment and test report: [docs/results/t4-647a292](docs/results/t4-647a292). Numbers in [docs/paper_notes.md](docs/paper_notes.md) come from the original papers, not from this code.
 
@@ -156,7 +158,7 @@ On a GPU, use the [Colab notebook](notebooks/flashattention_colab.ipynb), which 
 - **Compared:** the Triton FA1 kernel as verified at `647a292`, read from Git history; the current kernel with tuned settings; explicit PyTorch attention; and SDPA. Forced SDPA kernels, FA2 and the block-wise versions can be added with `--methods`. All get the same tensors under `inference_mode`.
 - **Matrix:** sequence lengths 128 to 4096, head dimensions 64 and 128, batch sizes 1 and 4, 4 heads, float16 and bfloat16, with and without a causal mask.
 - **Correctness first:** a method is compared with a float64 reference before it is timed, and is dropped if it is wrong.
-- **Timing:** median and interquartile range of synchronised samples after warm-up. Methods are sampled in turn, so clock and temperature drift affect all of them. Compilation is timed separately, in the first call each kernel variant makes.
+- **Timing:** median and interquartile range of synchronised samples after warm-up. From the run after `647a292` on, methods are sampled in turn, so clock and temperature drift affect all of them. Compilation is timed separately.
 - **Memory:** the allocator's peak during one call, in total and above what was allocated before it. This is not memory traffic, which is what FlashAttention reduces and which this project does not measure.
 - **Record keeping:** the commit, GPU, driver and library versions are saved. Unsupported, out-of-memory, incorrect and failed configurations are kept as rows. Interrupted runs resume.
 

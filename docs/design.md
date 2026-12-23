@@ -29,7 +29,7 @@ Triton has no `break` or `continue`. The causal early exit is therefore part of 
 ## Precision
 
 - Scores, the running statistics and the output accumulate in float32, and the result is rounded to the input dtype. This holds inside `torch.autocast` too.
-- In the Triton kernel, 16-bit inputs are multiplied in their own dtype with float32 accumulation, so tensor cores can be used where the GPU has them. For the product with `V` the softmax weights are first rounded to that dtype. The running sum uses the unrounded weights. The PyTorch and C++ versions multiply in float32 throughout.
+- In the Triton kernel, unless `widen` is set, 16-bit inputs are multiplied in their own dtype with float32 accumulation, so tensor cores can be used where the GPU has them. For the product with `V` the softmax weights are first rounded to that dtype. The running sum uses the unrounded weights. The PyTorch and C++ versions multiply in float32 throughout.
 - For float32 inputs Triton's default is TF32, which keeps 10 fraction bits. The kernels request IEEE products instead.
 - Element offsets are 64-bit. In float16, 2^31 elements is only 4 GB.
 
