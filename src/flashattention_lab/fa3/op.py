@@ -1,8 +1,18 @@
 import torch
 from .spec import pick_fa3_spec
 from .torch.impl import fa3_torch
-from .triton.impl import fa3_triton
-from .cuda.impl import fa3_cuda
+
+def fa3_triton(*args):
+    from .triton.impl import fa3_triton as run
+
+    return run(*args)
+
+
+def fa3_cuda(*args):
+    from .aten.impl import fa3_cuda as run
+
+    return run(*args)
+
 
 def fa3_attention(q, k, v, causal=False, softmax_scale=None, backend="auto", fp8=False):
     if softmax_scale is None:

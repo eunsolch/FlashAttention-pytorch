@@ -1,0 +1,33 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "flashattention-lab"
+version = "0.1.0"
+description = "Tested reference implementations of the FlashAttention algorithms in PyTorch, Triton and C++/ATen."
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.11"
+keywords = ["attention", "flashattention", "pytorch", "triton", "gpu"]
+classifiers = [
+  "Programming Language :: Python :: 3",
+  "Operating System :: MacOS",
+  "Operating System :: POSIX :: Linux",
+  "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+dependencies = ["torch>=2.14", "numpy"]
+
+[project.optional-dependencies]
+triton = ["triton>=3.8,<3.10; platform_system == 'Linux'"]
+bench = ["matplotlib>=3.8"]
+test = ["pytest>=8", "matplotlib>=3.8", "nbformat>=5.10"]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests/cpu"]
+pythonpath = ["src", "."]
+addopts = "-ra"

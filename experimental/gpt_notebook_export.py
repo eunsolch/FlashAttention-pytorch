@@ -1,4 +1,20 @@
-# FlashAttention PyTorch module extracted from the notebook
+"""Unmaintained export of an early training notebook. Not part of the installed package.
+
+Kept for reference only. It needs `datasets`, `tiktoken` and `tqdm`, and running it as a
+script downloads part of OpenWebText and starts training a GPT-style model.
+
+Known defects, deliberately left as they were:
+- BackwardPass normalises each tile with that tile's own max and sum, so gradients are
+  wrong whenever the sequence is longer than `block_size`.
+- Decoder.forward calls the second attention layer (`FeedForward`) without the causal
+  mask, so future tokens leak even when a mask is supplied.
+- Dropout is renormalised by the dropped sum, which biases the output and can give NaN.
+- ForwardPass gives NaN when a whole tile row is masked.
+- Every sampled dropout mask is stored, so training memory is quadratic in length.
+- Several FlashAttentionConfig fields (warm-up, activation, initializer range) are unused.
+
+The tested implementations live in `src/flashattention_lab`.
+"""
 import torch
 from torch import nn
 import math
