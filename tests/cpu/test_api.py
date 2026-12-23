@@ -1,0 +1,181 @@
+"""Public API: shapes, validation, backend selection and reporting."""
+import sys
+import types
+
+import pytest
+import torch
+
+import flashattention_lab.backends as backends
+from flashattention_lab import BackendUnavailableError, backend_status, flash_attention
+from flashattention_lab.backends import select_backend
+from flashattention_lab.fa1.op import fa1_attention
+from flashattention_lab.fa2.op import fa2_attention
+from flashattention_lab.fa3.op import fa3_attention
+from tests.inputs import DTYPES, make_qkv
+from tests.reference import reference_forward
+from tests.tolerances import assert_lse_close, assert_output_close
+
+VARIANTS = ["fa1", "fa2", "fa3"]
+
+
+@pytest.mark.parametrize("dtype", DTYPES, ids=str)
+@pytest.mark.parametrize("variant", VARIANTS)
+@pytest.mark.parametrize("batch,heads", [(1, 1), (2, 4), (4, 2)])
+def test_multi_head_input_keeps_its_shape(batch, heads, variant, dtype):
+    q, k, v = make_qkv((batch, heads, 65, 32), dtype=dtype)
+    o, lse = flash_attention(q, k, v, variant=variant, causal=True)
+    expected_o, expected_lse = reference_forward(q, k, v, causal=True)
+    assert o.shape == (batch, heads, 65, 32) and lse.shape == (batch, heads, 65)
+    assert_output_close(o, expected_o, dtype)
+    assert_lse_close(lse, expected_lse)
+
+
+@pytest.mark.parametrize("attention", [fa1_attention, fa2_attention, fa3_attention])
+def test_flattened_and_multi_head_inputs_agree(attention):
+    q, k, v = make_qkv((2, 4, 65, 32))
+    o, lse = attention(q, k, v, causal=True)
+    flat_o, flat_lse = attention(*(t.flatten(0, 1) for t in (q, k, v)), causal=True)
+    assert flat_o.shape == (8, 65, 32) and flat_lse.shape == (8, 65)
+    assert torch.equal(flat_o, o.flatten(0, 1)) and torch.equal(flat_lse, lse.flatten(0, 1))
+
+
+def test_transposed_head_layout_is_accepted():
+    """(B, N, H, D).transpose(1, 2) is how most models produce heads, and is not contiguous."""
+    q, k, v = (t.transpose(1, 2) for t in make_qkv((2, 65, 4, 32)))
+    o, _ = flash_attention(q, k, v)
+    assert_output_close(o, reference_forward(q, k, v, causal=False)[0], q.dtype)
+
+
+def test_gradients_reach_multi_head_inputs():
+    q, k, v = (t.requires_grad_() for t in make_qkv((1, 2, 65, 32)))
+    flash_attention(q, k, v, causal=True)[0].sum().backward()
+    assert all(t.grad is not None and t.grad.shape == t.shape for t in (q, k, v))
+
+
+def _shapes(q, k=None, v=None):
+    k, v = k or q, v or q
+    return tuple(torch.zeros(s) for s in (q, k, v))
+
+
+@pytest.mark.parametrize(
+    "tensors,message",
+    [
+        (_shapes((2, 16, 32), k=(2, 8, 32), v=(2, 8, 32)), "same shape"),
+        (_shapes((2, 16, 32), v=(2, 16, 64)), "same shape"),
+        (_shapes((16, 32)), "3-D"),
+        (_shapes((1, 1, 1, 16, 32)), "3-D"),
+        (_shapes((2, 0, 32)), "empty"),
+        (_shapes((0, 16, 32)), "empty"),
+    ],
+    ids=["short-keys", "value-dim", "2-D", "5-D", "zero-length", "zero-batch"],
+)
+def test_bad_shapes_are_rejected(tensors, message):
+    with pytest.raises(ValueError, match=message):
+        flash_attention(*tensors)
+
+
+def test_bad_dtypes_devices_and_options_are_rejected():
+    q = torch.zeros(1, 16, 32)
+    for bad in (q.double(), q.long()):
+        with pytest.raises(TypeError, match="float32, float16 or bfloat16"):
+            flash_attention(bad, bad, bad)
+    with pytest.raises(TypeError, match="same dtype"):
+        flash_attention(q, q.half(), q)
+    with pytest.raises(ValueError, match="same device"):
+        flash_attention(q, q.to("meta"), q)
+    with pytest.raises(ValueError, match="finite"):
+        flash_attention(q, q, q, softmax_scale=float("nan"))
+    with pytest.raises(ValueError, match="variant"):
+        flash_attention(q, q, q, variant="fa4")
+    with pytest.raises(ValueError, match="tile"):
+        flash_attention(q, q, q, tile=(0, 64))
+
+
+def test_info_reports_what_ran():
+    q, k, v = make_qkv((1, 2, 65, 32), dtype=torch.bfloat16)
+    _, _, info = flash_attention(q, k, v, variant="fa2", tile=(48, 32), return_info=True)
+    assert (info.variant, info.backend, info.device, info.dtype) == ("fa2", "torch", "cpu", "bfloat16")
+    assert (info.br, info.bc, info.precision) == (48, 32, "native")
+    assert "CUDA" in info.fallback_reason
+
+
+def test_explicit_torch_backend_has_no_fallback_reason():
+    q = torch.zeros(1, 16, 32)
+    assert flash_attention(q, q, q, backend="torch", return_info=True)[2].fallback_reason is None
+
+
+def test_unavailable_backend_explains_itself():
+    q = torch.zeros(1, 16, 32)
+    with pytest.raises(BackendUnavailableError, match="needs CUDA tensors"):
+        flash_attention(q, q, q, backend="triton")
+    with pytest.raises(ValueError, match="no custom CUDA kernel.*triton.*aten"):
+        flash_attention(q, q, q, backend="cuda")
+    with pytest.raises(ValueError, match="unknown backend"):
+        flash_attention(q, q, q, backend="tpu")
+
+
+def test_status_lists_every_backend_with_a_reason():
+    status = backend_status()
+    assert set(status) == {"torch", "triton", "triton-interpreter", "aten"}
+    assert status["torch"].available
+    assert all(s.available or s.reason for s in status.values())
+
+
+REQUEST = dict(variant="fa1", device_type="cuda", dtype=torch.float16, head_dim=64, needs_grad=False, fp8=False, tile=(128, 128))
+
+
+@pytest.fixture
+def working_triton(monkeypatch):
+    """Pretend a CUDA machine with Triton, so the selection rules can be tested anywhere."""
+    monkeypatch.setattr(backends, "_triton_problem", lambda: None)
+    monkeypatch.setattr(backends, "_native_bf16", lambda: False)
+
+
+def test_auto_prefers_triton_on_cuda(working_triton):
+    assert select_backend("auto", **REQUEST) == ("triton", None)
+
+
+@pytest.mark.parametrize(
+    "change,reason",
+    [
+        ({"needs_grad": True}, "forward-only"),
+        ({"head_dim": 48}, "16, 32, 64, 128, 256"),
+        ({"head_dim": 96}, "16, 32, 64, 128, 256"),
+        ({"dtype": torch.bfloat16}, "bfloat16"),
+        ({"tile": (48, 64)}, "power of two"),
+        ({"variant": "fa3", "fp8": True}, "FP8"),
+    ],
+    ids=["grad", "dim48", "dim96", "bf16", "tile", "fp8"],
+)
+def test_unsupported_triton_requests(working_triton, change, reason):
+    """auto falls back and says why; an explicit request fails with the same reason."""
+    request = {**REQUEST, **change}
+    chosen, why = select_backend("auto", **request)
+    assert chosen == "torch" and reason in why
+    with pytest.raises((BackendUnavailableError, NotImplementedError), match=reason.replace("(", r"\(")):
+        select_backend("triton", **request)
+
+
+def test_auto_does_not_hide_a_failing_kernel(working_triton, monkeypatch):
+    def broken_kernel(*args):
+        raise RuntimeError("kernel bug")
+
+    monkeypatch.setattr(backends, "select_backend", lambda *a, **k: ("triton", None))
+    monkeypatch.setitem(
+        sys.modules, "flashattention_lab.fa1.triton.impl", types.SimpleNamespace(fa1_triton=broken_kernel)
+    )
+    q = torch.zeros(1, 16, 32)
+    with pytest.raises(RuntimeError, match="kernel bug"):
+        flash_attention(q, q, q)
+
+
+def test_environment_report_is_json_and_not_identifying():
+    import getpass
+    import json
+    import socket
+
+    from flashattention_lab.env import collect_environment
+
+    text = json.dumps(collect_environment())
+    assert {"python", "torch", "backends", "gpu"} <= set(json.loads(text))
+    assert getpass.getuser() not in text and socket.gethostname() not in text
