@@ -1,337 +1,323 @@
+"""Benchmark matrix, methods, timing, memory measurement and result storage."""
 from __future__ import annotations
 
-import argparse
 import csv
+import hashlib
+import itertools
 import json
 import math
+import os
 import statistics
-import sys
+import subprocess
 import time
-from contextlib import nullcontext
+import warnings
+from collections.abc import Callable
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
+
+import torch
+import torch.nn.functional as F
+from torch.nn.attention import SDPBackend, sdpa_kernel
+
+from flashattention_lab import BackendUnavailableError, flash_attention
+
+DTYPES = {"fp32": torch.float32, "fp16": torch.float16, "bf16": torch.bfloat16}
 
 
-REPO_ROOT = Path(__file__).resolve().parents[1]
-SRC_DIR = REPO_ROOT / "src"
-if str(SRC_DIR) not in sys.path:
-    sys.path.insert(0, str(SRC_DIR))
-
-RESULTS_DIR = Path(__file__).resolve().parent / "results"
-FIGURES_DIR = Path(__file__).resolve().parent / "figures"
-TABLES_DIR = Path(__file__).resolve().parent / "tables"
-for _d in (RESULTS_DIR, FIGURES_DIR, TABLES_DIR):
-    _d.mkdir(parents=True, exist_ok=True)
-
-try:
-    import torch
-except Exception as exc:  # pragma: no cover - torch is required at runtime
-    raise RuntimeError("PyTorch must be installed to run benchmarks") from exc
+# --- Matrix -----------------------------------------------------------------------------
 
 
-def has_cuda() -> bool:
-    return torch.cuda.is_available()
-
-
-def has_triton() -> bool:
-    if not has_cuda():
-        return False
-    try:
-        import triton  # type: ignore  # noqa: F401
-    except Exception:
-        return False
-    return True
-
-
-def has_fa1_cuda() -> bool:
-    if not has_cuda():
-        return False
-    try:
-        from fa1.cuda.impl import _load_ext
-
-        _load_ext()
-    except Exception:
-        return False
-    return True
-
-
-def has_fa2_cuda() -> bool:
-    if not has_cuda():
-        return False
-    try:
-        from fa2.cuda.impl import _load_ext
-
-        _load_ext()
-    except Exception:
-        return False
-    return True
-
-
-def has_fa3_cuda() -> bool:
-    if not has_cuda():
-        return False
-    try:
-        from fa3.cuda.impl import _load_ext
-
-        _load_ext()
-    except Exception:
-        return False
-    return True
-
-
-def make_qkv(
-    batch: int,
-    heads: int,
-    seqlen: int,
-    head_dim: int,
-    device: str,
-    dtype: torch.dtype,
-) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    shape = (batch, heads, seqlen, head_dim)
-    g = torch.Generator(device=device)
-    g.manual_seed(0)
-    q = torch.randn(shape, device=device, dtype=dtype, generator=g)
-    k = torch.randn(shape, device=device, dtype=dtype, generator=g)
-    v = torch.randn(shape, device=device, dtype=dtype, generator=g)
-    return q, k, v
-
-
-def benchmark_fn(
-    fn: Callable[[], torch.Tensor],
-    device: str,
-    warmup: int,
-    iters: int,
-) -> Tuple[float, float, Optional[float]]:
-    """Benchmark callable returning a tensor. Returns (mean_ms, std_ms, peak_mem_mb)."""
-    if device == "cuda":
-        torch.cuda.synchronize()
-    use_grad = getattr(fn, "_requires_grad", False)
-    context = nullcontext if use_grad else torch.inference_mode
-    with context():
-        for _ in range(warmup):
-            out = fn()
-            if torch.is_tensor(out):
-                _ = out.sum().item()
-            elif isinstance(out, (list, tuple)) and torch.is_tensor(out[0]):
-                _ = out[0].sum().item()
-
-        if device == "cuda":
-            torch.cuda.synchronize()
-
-        times: List[float] = []
-        peak_mem_mb: Optional[float] = None
-        for _ in range(iters):
-            if device == "cuda":
-                torch.cuda.reset_peak_memory_stats()
-                start_mem = torch.cuda.memory_allocated()
-            start = time.perf_counter()
-            out = fn()
-            if device == "cuda":
-                torch.cuda.synchronize()
-            end = time.perf_counter()
-            if torch.is_tensor(out):
-                _ = out.sum().item()
-            elif isinstance(out, (list, tuple)) and torch.is_tensor(out[0]):
-                _ = out[0].sum().item()
-            times.append((end - start) * 1e3)
-            if device == "cuda":
-                peak = torch.cuda.max_memory_allocated()
-                used = peak - start_mem
-                mem_mb = used / (1024 * 1024)
-                peak_mem_mb = mem_mb if peak_mem_mb is None else max(peak_mem_mb, mem_mb)
-
-    mean_ms = statistics.mean(times)
-    std_ms = statistics.pstdev(times) if len(times) > 1 else 0.0
-    return mean_ms, std_ms, peak_mem_mb
-
-
-def maybe_cast_dtype(dtype: str) -> Optional[torch.dtype]:
-    mapping = {
-        "fp16": torch.float16,
-        "float16": torch.float16,
-        "bf16": torch.bfloat16,
-        "bfloat16": torch.bfloat16,
-        "fp32": torch.float32,
-        "float32": torch.float32,
-    }
-    return mapping.get(dtype.lower(), None)
-
-
-@dataclass
-class BenchmarkRecord:
-    method: str
-    algo: str
-    backend: str
-    direction: str
+@dataclass(frozen=True)
+class Config:
+    seq_len: int
+    head_dim: int
+    batch: int
+    heads: int
     dtype: str
     causal: bool
-    seqlen: int
-    head_dim: int
-    batch_size: int
-    num_heads: int
-    mean_ms: Optional[float]
-    std_ms: Optional[float]
-    tflops: Optional[float]
-    peak_mem_mb: Optional[float]
-    status: str
-    fp8: Optional[bool] = None
-    config: Optional[str] = None
-    error: Optional[str] = None
 
-    def label(self) -> str:
-        pieces = [self.method]
-        if self.fp8 is True:
-            pieces.append("fp8")
-        if self.config:
-            pieces.append(self.config)
-        return " / ".join(pieces)
+    def as_dict(self) -> dict:
+        return asdict(self)
 
-    def to_row(self) -> List[str]:
-        return [
-            self.method,
-            self.backend,
-            self.direction,
-            self.dtype,
-            f"B{self.batch_size} H{self.num_heads} N{self.seqlen} D{self.head_dim}",
-            "causal" if self.causal else "non-causal",
-            f"{self.mean_ms:.2f}" if self.mean_ms is not None else "-",
-            f"{self.std_ms:.2f}" if self.std_ms is not None else "-",
-            f"{self.tflops:.2f}" if self.tflops is not None else "-",
-            f"{self.peak_mem_mb:.1f}" if self.peak_mem_mb is not None else "-",
-            self.status if not self.error else f"{self.status} ({self.error})",
-        ]
-
-    def to_dict(self) -> Dict[str, Any]:
-        data = asdict(self)
-        return data
+    def __str__(self) -> str:
+        mode = "causal" if self.causal else "full"
+        return f"n={self.seq_len} d={self.head_dim} b={self.batch} h={self.heads} {self.dtype} {mode}"
 
 
-def attention_flops(batch: int, heads: int, seqlen: int, head_dim: int, direction: str = "forward") -> float:
-    # Forward attention = 2 matmuls (qk^T and p*v) ~ 4 * B * H * N^2 * D FLOPs.
-    # Backward roughly doubles the forward compute, so we scale by 2 for backward.
-    forward_factor = 4.0
-    factor = forward_factor if direction == "forward" else forward_factor * 2.0
-    return factor * batch * heads * (seqlen**2) * head_dim
-
-
-def compute_tflops(
-    batch: int, heads: int, seqlen: int, head_dim: int, mean_ms: Optional[float], direction: str
-) -> Optional[float]:
-    if mean_ms is None or math.isnan(mean_ms):
-        return None
-    flops = attention_flops(batch, heads, seqlen, head_dim, direction)
-    return flops / (mean_ms / 1000.0) / 1e12
-
-
-def is_oom_error(exc: Exception) -> bool:
-    text = str(exc).lower()
-    return "out of memory" in text or isinstance(exc, torch.cuda.OutOfMemoryError)
-
-
-def format_table(headers: Sequence[str], rows: Sequence[Sequence[str]]) -> str:
-    col_widths = [len(h) for h in headers]
-    for row in rows:
-        for i, cell in enumerate(row):
-            col_widths[i] = max(col_widths[i], len(cell))
-
-    def fmt_row(row: Sequence[str]) -> str:
-        return " | ".join(cell.ljust(col_widths[i]) for i, cell in enumerate(row))
-
-    sep = "-+-".join("-" * w for w in col_widths)
-    parts = [fmt_row(headers), sep]
-    parts.extend(fmt_row(r) for r in rows)
-    return "\n".join(parts)
-
-
-def add_common_args(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument("--device", default="cuda" if has_cuda() else "cpu", choices=["cpu", "cuda"])
-    parser.add_argument(
-        "--seqlen",
-        type=int,
-        nargs="+",
-        default=[512, 1024, 2048, 4096, 8192, 16384],
-        help="Sequence lengths",
-    )
-    parser.add_argument("--head-dim", type=int, nargs="+", default=[64, 128, 256], help="Head dimensions")
-    parser.add_argument("--batch-size", type=int, nargs="+", default=[1, 2], help="Batch sizes")
-    parser.add_argument("--num-heads", type=int, nargs="+", default=[4], help="Number of heads")
-    parser.add_argument("--causal", action="store_true", help="Run only causal mode (defaults to both)")
-    parser.add_argument("--non-causal-only", action="store_true", help="Run only non-causal mode")
-    parser.add_argument("--dtypes", type=str, nargs="+", default=["fp16", "bf16"], help="Dtypes: fp16 bf16 fp32")
-    parser.add_argument("--warmup", type=int, default=5, help="Warmup iterations")
-    parser.add_argument("--iters", type=int, default=20, help="Timed iterations")
-
-
-def iter_causal_flags(args: argparse.Namespace) -> Iterable[bool]:
-    if args.causal:
-        return [True]
-    if args.non_causal_only:
-        return [False]
-    return [False, True]
-
-
-def format_result_row(entry: Dict[str, Optional[str]]) -> List[str]:
+def matrix(name: str, dtypes=("fp16", "bf16")) -> list[Config]:
+    lengths, head_dims, batches = {
+        "smoke": ((128, 512), (64,), (1,)),
+        "full": ((128, 512, 1024, 2048, 4096), (64, 128), (1, 4)),
+    }[name]
     return [
-        entry.get("backend", ""),
-        entry.get("dtype", ""),
-        entry.get("shape", ""),
-        entry.get("causal", ""),
-        entry.get("mean", ""),
-        entry.get("std", ""),
-        entry.get("mem", ""),
-        entry.get("status", ""),
+        Config(seq_len=n, head_dim=d, batch=b, heads=4, dtype=t, causal=c)
+        for t, c, d, b, n in itertools.product(dtypes, (False, True), head_dims, batches, lengths)
     ]
 
 
-def write_results(name: str, records: Sequence[BenchmarkRecord]) -> Dict[str, Path]:
-    timestamp = time.strftime("%Y%m%d-%H%M%S")
-    safe_name = name.replace(" ", "_")
-    json_path = RESULTS_DIR / f"{safe_name}_{timestamp}.json"
-    csv_path = RESULTS_DIR / f"{safe_name}_{timestamp}.csv"
+def make_inputs(config: Config, device: str, seq_len=None, batch=None):
+    """Seeded, contiguous ``(batch, heads, n, d)`` tensors, drawn on the CPU."""
+    generator = torch.Generator().manual_seed(0)
+    shape = (batch or config.batch, config.heads, seq_len or config.seq_len, config.head_dim)
+    return tuple(torch.randn(shape, generator=generator).to(device, DTYPES[config.dtype]) for _ in range(3))
 
-    payload = [r.to_dict() for r in records]
-    with json_path.open("w", encoding="utf-8") as f:
-        json.dump(payload, f, indent=2)
 
-    fieldnames = [
-        "method",
-        "algo",
-        "backend",
-        "direction",
-        "dtype",
-        "causal",
-        "seqlen",
-        "head_dim",
-        "batch_size",
-        "num_heads",
-        "mean_ms",
-        "std_ms",
-        "tflops",
-        "peak_mem_mb",
-        "status",
-        "fp8",
-        "config",
-        "error",
-    ]
-    with csv_path.open("w", newline="", encoding="utf-8") as f:
-        writer = csv.DictWriter(f, fieldnames=fieldnames)
+# --- Methods ----------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class Method:
+    """``prepare(config, device)`` returns ``fn(q, k, v, causal, scale) -> (output, ran_as)``.
+
+    ``ran_as`` may be None when it has to be found with the profiler. ``strict`` methods
+    must be accurate to the output dtype. PyTorch's own 16-bit paths round intermediate
+    scores, so they are held to a looser bound that still catches a wrong mask.
+    """
+
+    label: str
+    prepare: Callable
+    strict: bool = True
+
+
+def _explicit(config, device):
+    # The mask is built once, outside the timed call, as a model would do.
+    future = torch.ones(config.seq_len, config.seq_len, dtype=torch.bool, device=device).triu(1) if config.causal else None
+
+    def fn(q, k, v, causal, scale):
+        n = q.shape[-2]
+        scores = q @ k.transpose(-2, -1) * scale
+        if causal:
+            mask = future if n == config.seq_len else torch.ones(n, n, dtype=torch.bool, device=q.device).triu(1)
+            scores = scores.masked_fill(mask, float("-inf"))
+        return scores.softmax(-1) @ v, "matmul+softmax+matmul"
+
+    return fn
+
+
+def _sdpa(*backends):
+    def prepare(config, device):
+        def fn(q, k, v, causal, scale):
+            if not backends:
+                return F.scaled_dot_product_attention(q, k, v, is_causal=causal, scale=scale), None
+            with sdpa_kernel(list(backends)):
+                return F.scaled_dot_product_attention(q, k, v, is_causal=causal, scale=scale), None
+
+        return fn
+
+    return prepare
+
+
+def _ours(variant, backend):
+    def prepare(config, device):
+        def fn(q, k, v, causal, scale):
+            o, _, info = flash_attention(
+                q, k, v, variant=variant, causal=causal, softmax_scale=scale, backend=backend, return_info=True
+            )
+            return o, info.backend
+
+        return fn
+
+    return prepare
+
+
+METHODS = {
+    "explicit": Method("Explicit PyTorch", _explicit, strict=False),
+    "sdpa": Method("PyTorch SDPA", _sdpa(), strict=False),
+    "sdpa_math": Method("SDPA, math", _sdpa(SDPBackend.MATH), strict=False),
+    "sdpa_mem_efficient": Method("SDPA, memory-efficient", _sdpa(SDPBackend.EFFICIENT_ATTENTION), strict=False),
+    "sdpa_flash": Method("SDPA, flash", _sdpa(SDPBackend.FLASH_ATTENTION), strict=False),
+    "fa1_triton": Method("Triton FA1", _ours("fa1", "triton")),
+    "fa2_triton": Method("Triton FA2", _ours("fa2", "triton")),
+    "fa1_torch": Method("FA1 block-wise Python loop", _ours("fa1", "torch")),
+    "fa1_aten": Method("FA1 block-wise C++/ATen loop", _ours("fa1", "aten")),
+}
+DEFAULT_METHODS = ["explicit", "sdpa", "sdpa_math", "sdpa_mem_efficient", "sdpa_flash", "fa1_triton", "fa2_triton"]
+
+# Operator names that show which kernel scaled_dot_product_attention dispatched to.
+_SDPA_KERNELS = {
+    "_scaled_dot_product_flash_attention": "flash",
+    "_scaled_dot_product_efficient_attention": "mem_efficient",
+    "_scaled_dot_product_cudnn_attention": "cudnn",
+    "_scaled_dot_product_attention_math": "math",
+}
+
+
+def identify_sdpa_kernel(call) -> str:
+    """Run once under the profiler and name the kernel. Never do this inside a timed call."""
+    with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CPU]) as profile:
+        call()
+    names = {event.key for event in profile.key_averages()}
+    found = [label for op, label in _SDPA_KERNELS.items() if any(op in name for name in names)]
+    return "+".join(found) if found else "unidentified"
+
+
+# --- Failures ---------------------------------------------------------------------------
+
+
+def classify_failure(exc: Exception) -> tuple[str, str]:
+    """Map an exception to a row status. Only an unexplained one is an ``error``."""
+    text = str(exc).strip() or type(exc).__name__
+    if isinstance(exc, torch.OutOfMemoryError) or "out of memory" in text.lower():
+        return "oom", text.splitlines()[0]
+    no_sdpa_kernel = "No available kernel" in text or "No viable backend" in text  # CUDA and CPU wording
+    if isinstance(exc, (BackendUnavailableError, NotImplementedError)) or no_sdpa_kernel:
+        return "unsupported", text.splitlines()[0]
+    if type(exc).__name__ == "OutOfResources":  # Triton: the tile needs too much shared memory
+        return "unsupported", text.splitlines()[0]
+    return "error", f"{type(exc).__name__}: {text}"[:2000]
+
+
+def dtype_problem(dtype: str, device: str) -> str | None:
+    if device == "cuda" and dtype == "bf16" and not torch.cuda.is_bf16_supported(including_emulation=False):
+        return "this GPU has no native bfloat16"
+    return None
+
+
+# --- Measurement ------------------------------------------------------------------------
+
+
+def synchronize(device: str) -> None:
+    if device == "cuda":
+        torch.cuda.synchronize()
+    elif device == "mps":
+        torch.mps.synchronize()
+
+
+def timed_ms(call, device: str, repeats: int = 1) -> float:
+    """Wall time per call, with all queued GPU work finished before and after."""
+    synchronize(device)
+    start = time.perf_counter()
+    for _ in range(repeats):
+        call()
+    synchronize(device)
+    return (time.perf_counter() - start) * 1e3 / repeats
+
+
+def measure_latency(call, device: str, *, warmup: int, samples: int, max_seconds: float) -> dict:
+    """Median latency and its spread, after warm-up.
+
+    Short calls are repeated so that each sample lasts at least about 2 ms, which keeps
+    timer and synchronisation overhead small. Sampling stops after ``max_seconds``, but
+    never before three samples.
+    """
+    first = timed_ms(call, device)
+    for _ in range(warmup):
+        call()
+    repeats = max(1, min(1000, math.ceil(2.0 / max(timed_ms(call, device), 1e-3))))
+    values, deadline = [], time.perf_counter() + max_seconds
+    while len(values) < samples and (len(values) < 3 or time.perf_counter() < deadline):
+        values.append(timed_ms(call, device, repeats))
+    p25, median, p75 = statistics.quantiles(values, n=4, method="inclusive") if len(values) > 1 else values * 3
+    return {
+        "first_call_ms": first,
+        "median_ms": median,
+        "p25_ms": p25,
+        "p75_ms": p75,
+        "mean_ms": statistics.fmean(values),
+        "stdev_ms": statistics.stdev(values) if len(values) > 1 else 0.0,
+        "min_ms": min(values),
+        "calls_per_sample": repeats,
+        "samples_ms": values,
+    }
+
+
+def measure_memory(call, device: str) -> dict:
+    """PyTorch allocator peak during one call, in total and above what was allocated before.
+
+    This is allocated memory. It is not memory traffic, and it leaves out memory that the
+    CUDA context and driver use.
+    """
+    if device != "cuda":
+        return {"peak_bytes": None, "incremental_bytes": None}
+    synchronize(device)
+    torch.cuda.empty_cache()
+    torch.cuda.reset_peak_memory_stats()
+    before = torch.cuda.memory_allocated()
+    result = call()
+    synchronize(device)
+    peak = torch.cuda.max_memory_allocated()
+    del result
+    return {"peak_bytes": peak, "incremental_bytes": peak - before}
+
+
+# --- Storage ----------------------------------------------------------------------------
+
+
+def git_commit(root: Path) -> str:
+    """The checked-out commit, marked ``-dirty`` when tracked files have been edited."""
+
+    def git(*args):
+        return subprocess.run(["git", "-C", str(root), *args], capture_output=True, text=True, check=True).stdout.strip()
+
+    try:
+        return git("rev-parse", "HEAD") + ("-dirty" if git("status", "--porcelain", "--untracked-files=no") else "")
+    except (OSError, subprocess.CalledProcessError):
+        return "unknown"
+
+
+class ResultStore:
+    """Append-only JSON lines, one per measured configuration. The last row for a key wins."""
+
+    def __init__(self, path: Path):
+        self.path = Path(path)
+
+    @staticmethod
+    def key(fields: dict) -> str:
+        return hashlib.sha256(json.dumps(fields, sort_keys=True).encode()).hexdigest()[:20]
+
+    def latest(self) -> list[dict]:
+        rows = {}
+        if self.path.exists():
+            for line in self.path.read_text(encoding="utf-8").splitlines():
+                try:
+                    row = json.loads(line)
+                    rows[row["key"]] = row
+                except (json.JSONDecodeError, KeyError, TypeError):
+                    continue  # a line cut short when the runtime was disconnected
+        return list(rows.values())
+
+    def append(self, row: dict) -> None:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        torn = self.path.exists() and self.path.stat().st_size and not self.path.read_bytes().endswith(b"\n")
+        with self.path.open("a", encoding="utf-8") as f:
+            f.write(("\n" if torn else "") + json.dumps(row) + "\n")
+            f.flush()
+            os.fsync(f.fileno())
+
+
+def write_csv(rows: list[dict], path: Path) -> None:
+    columns = list(dict.fromkeys(c for r in rows for c in r if c not in ("samples_ms", "key")))
+    with path.open("w", newline="", encoding="utf-8") as f:
+        writer = csv.DictWriter(f, fieldnames=columns, extrasaction="ignore")
         writer.writeheader()
-        for record in records:
-            row = record.to_dict()
-            row["causal"] = bool(row["causal"])
-            writer.writerow(row)
-
-    return {"json": json_path, "csv": csv_path}
+        writer.writerows(rows)
 
 
-def load_results(paths: Sequence[Path]) -> List[BenchmarkRecord]:
-    loaded: List[BenchmarkRecord] = []
-    for path in paths:
-        if not path.exists():
-            continue
-        with path.open("r", encoding="utf-8") as f:
-            data = json.load(f)
-        for row in data:
-            loaded.append(BenchmarkRecord(**row))
-    return loaded
+def write_summary(rows: list[dict], path: Path) -> None:
+    """A Markdown table of every row, including the ones that did not produce a timing."""
+    lines = [
+        "| Method | Ran as | Config | Status | Median ms | IQR ms | Extra memory MiB | Max abs error | Relative error |",
+        "|---|---|---|---|---|---|---|---|---|",
+    ]
+    for r in rows:
+        config = Config(**{f: r[f] for f in Config.__dataclass_fields__})
+        cells = [METHODS[r["method"]].label if r["method"] in METHODS else r["method"], r.get("ran_as") or "", str(config)]
+        if r["status"] == "ok":
+            memory = r.get("incremental_bytes")
+            cells += [
+                "ok",
+                f"{r['median_ms']:.3f}",
+                f"{r['p25_ms']:.3f} to {r['p75_ms']:.3f}",
+                "n/a" if memory is None else f"{memory / 2**20:.1f}",
+                f"{r['max_abs_error']:.1e}",
+                f"{r['relative_error']:.1e}",
+            ]
+        else:
+            cells += [f"{r['status']}: {r['message'][:120]}".replace("|", "/").replace("\n", " "), *[""] * 5]
+        lines.append("| " + " | ".join(cells) + " |")
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+def quiet_sdpa_warnings() -> None:
+    """Forcing an unavailable SDPA kernel warns once per reason; the row records the failure."""
+    warnings.filterwarnings("ignore", message=".*(kernel not used because|attention requires|does not support).*")
