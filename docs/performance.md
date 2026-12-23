@@ -12,13 +12,13 @@ It separates three kinds of evidence:
 
 | Suspected cause | Verdict | Main evidence |
 |---|---|---|
-| The compiler does not use the T4's tensor cores | **Supported, and the largest factor** | The same kernel and tiles run 7.7 to 9.5 times faster when Triton 3.2 compiles them |
-| Too many values held in registers at once (`chunk` and fewer warps) | **The change helps; the reason is not isolated** | 1.6x at head dimension 64, 2.2x to 2.6x at 128 |
+| The compiler does not use the T4's tensor cores | **Likely the main cause.** The compiler version is the largest factor measured | The same kernel and tiles run 7.7 to 9.5 times faster when Triton 3.2 compiles them, across two sessions. Registers, spills and shared memory change too |
+| Too many values held in registers at once (`chunk` and fewer warps) | **The change helps; the reason is not isolated** | 1.6x at head dimension 64, on one tile only; 2.2x to 2.6x at 128 |
 | Register spills | **Minor** | Removing them gains 1.08x to 1.10x at head dimension 64. There are none at 128 |
 | One block of threads fills a whole processor (SM) | **Not needed for the gain at 128, open at 64** | The fastest setting at 128 (full mask) still fits only one block |
 | Small tiles read keys and values too often | **Did not limit the baseline** | Those reads take about 2% of its time at 64 and 6% at 128 |
 | float16 is widened before shared memory | **Open** | No setting isolates it |
-| FlashAttention-1's extra divisions | **Not a cause** | FA1 and FA2 differed by less than 2% in the first run |
+| FlashAttention-1's extra divisions | **Not a cause of the gap** | At length 4096, FA1 and FA2 differed by less than 2% in the first run. Methods were not sampled in turn there and identical SDPA calls drifted by up to 7%, so this rules out a large effect only |
 
 ## The gap
 
@@ -80,7 +80,8 @@ Median of 20 samples in turn at length 4096, batch 4 (measured by the tuner). `w
 What follows from this table:
 
 - **`widen` alone gains little:** 1.08x to 1.10x at head dimension 64, where it also removes all spills, and 1.04x to 1.06x at 128. So spills were a minor cost.
-- **`chunk` with half the warps gives most of the gain:** compare 64x16-w4-f32 with 64x16-w2-c8-f32 (1.6x), and at head dimension 128 32x32-w8-f32 with 32x32-w4-c8-f32 (2.5x to 2.6x). The two were always changed together on the same tile, so neither can be credited alone.
+- **`chunk` with half the warps gives most of the gain at 128, and at 64 only with 16-key tiles.** On the same tile it gives 2.2x to 2.6x at head dimension 128 (32x32 and 32x16) and 1.6x at 64 (64x16). `chunk` and the warp count were always changed together on the same tile, so neither can be credited alone.
+- **At head dimension 64, two other settings with `chunk` gain little:** 64x32-w4-c8-f32 and 128x32-w8-c8-f32 gain 1.06x to 1.12x, about the same as `widen` alone. Those tiles were not timed without `chunk`, so the reason is open.
 - **Blocks per SM do not explain the result at 128.** The fastest setting for full attention fits one block, like the baseline, and settings with two blocks and no `chunk` gain 1.03x. This was the leading suspicion before the run.
 - **Some choices are ties.** At head dimension 128, 73.02 against 73.60 ms is not a meaningful difference, and nor is 17.42 against 17.48 ms at 64.
 
@@ -103,18 +104,18 @@ Launch overhead is a separate matter. Attention over 16 tokens takes 0.21 ms thr
 ## 5. What is not a cause
 
 - **Causal masking.** At length 4096, causal attention takes 0.54 to 0.58 of the time of full attention for the baseline. Skipping future tiles works (measured).
-- **Extra arithmetic.** The loop contains exactly the multiply-adds that the two products need (generated code).
+- **Extra arithmetic.** The loop contains only 1% to 4% more multiply-adds than the two products need (generated code).
 
 ## Limits of these measurements
 
 - **One GPU, one session per compiler.** Clocks were read before and after each configuration, not during it. Power limits were not recorded.
-- **The order of methods is fixed.** The starting method rotates, but the cycle stays the same, so each one mostly follows the same neighbour. At length 4096 and batch 4, the optimized kernel took 1.05 to 1.37 times longer in the 7 of 30 samples directly after SDPA. Medians hide this. Correcting for it changes the median speed-up from 2.05x to 2.02x.
+- **The order of methods is fixed.** The starting method rotates, but the cycle stays the same, so each one mostly follows the same neighbour. At length 4096 and batch 4, the optimized kernel took 1.05 to 1.37 times longer in the 7 of 30 samples directly after SDPA. Medians hide this, because the baseline followed SDPA in 23 of 30 samples and the optimized kernel in only 7. Comparing only samples that did not follow SDPA, the median speed-up over the 16 long configurations is 2.02x instead of 2.05x. Comparing only samples that did, it is 1.82x, and the best configuration falls from 2.83x to 2.06x.
 - **The micro benchmark times separate kernels.** The product is measured at length 2048 and batch 1, the reads at length 4096 and batch 4, so they cannot be subtracted from each other or from the full kernel. Its first few samples ran at a lower clock.
 - **There are no hardware counters,** so stalls, real occupancy and shared-memory traffic are unknown.
 - **The Triton 3.2 candidates** have no compile report beyond a test that they fit a T4 and use tensor cores.
 
 ## What was dropped
 
-On the multiply-add path, tall tiles without `chunk` keep so much of `q` in shared memory that only one block fits, and they spill. Fewer warps without `chunk` spill up to 11.9 KB of stores and 22.9 KB of loads per thread (generated code). Neither was timed.
+On the multiply-add path, tall tiles with neither option keep so much of `q` in shared memory that only one block fits, and they spill. Fewer warps with neither option spill up to 11.9 KB of stores and 22.9 KB of loads per thread (generated code). None of these settings was timed with Triton 3.8.
 
 The work stops here. On a T4 with a supported Triton version, better settings are unlikely to close a gap of 7 to 9 times. That would take a compiler that uses this GPU's tensor cores, or a newer GPU, where Triton already does. Neither has been measured with a supported version.

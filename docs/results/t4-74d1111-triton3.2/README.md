@@ -11,11 +11,15 @@ It ran at the end of the [main run](../t4-74d1111), on the same GPU, in a separa
 
 ## What may not be concluded
 
-- **That the kernel is faster than SDPA in general.** SDPA ran 1.11 to 1.43 times slower here than in the main run. Against those earlier times, the kernel would be faster in only 3 of 8. The GPU's clock was lower after sampling here (1065 to 1275 MHz) than in seven of the eight matching configurations of the main run (1350 to 1575 MHz). That is consistent with the card reaching its power limit, but the reason was not recorded.
+- **That the kernel is faster than SDPA in general.** SDPA ran 1.11 to 1.43 times slower here than in the main run. Against those earlier times, the kernel would be faster in only 3 of 8. The cause was not recorded. The clock read after sampling was lower here in seven of the eight configurations, but in five of the eight SDPA slowed down by more than the clock did. The kernel's settings were also tuned in this session, on 4 of the 8 configurations, while SDPA ran as shipped.
 - **That tensor cores alone explain the difference.** The compilers also differ in registers, spills and shared memory.
 - **Anything about other cases:** batch size 1, shorter sequences, other dtypes, other GPUs, or SDPA's FlashAttention kernel, which a T4 cannot run.
 
 The GPU test suite was not run with Triton 3.2. The benchmark compared each kernel with float64 attention before timing it. The largest relative error was 2.8e-04.
+
+## Slow first samples
+
+In the four configurations of length 2048, the first 4 to 13 samples of every method were 1.7 to 1.9 times slower than the rest. The clock read 585 MHz just before these configurations and 1590 MHz before the others, so the GPU was probably still speeding up. Two later samples of the optimized kernel (head dimension 128, full mask) are slow as well. All medians fall in the faster group.
 
 ## Files
 

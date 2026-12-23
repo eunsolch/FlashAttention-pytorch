@@ -61,7 +61,7 @@ def test_baseline_figures_quoted_in_the_documentation():
     assert outcomes == {"passed": 249, "skipped": 113}
 
 
-# --- The final run: every number in the README is computed here from raw samples ----------
+# --- The final run: the README's tables and main figures are computed here from raw data ---
 
 BASELINE, OPTIMIZED = "fa1_triton_baseline", "fa1_triton_opt"
 
@@ -241,6 +241,85 @@ def test_tuning_table_in_the_performance_analysis():
             gains = [timed[head_dim, mask, "baseline"] / ms for mask, ms in ((False, full), (True, causal))]
             row = f"| {head_dim} | {name} | {blocks[head_dim, name]} | {full:.2f} | {gains[0]:.2f}x | {causal:.2f} | {gains[1]:.2f}x |"
         assert row in page
+
+
+def after_sdpa(methods):
+    """[(sample, whether it was taken directly after SDPA)] for both kernels.
+
+    Round i runs explicit, SDPA, baseline, optimized as a cycle that starts at method i % 4. So
+    the baseline follows SDPA except when it starts a round, and the optimized kernel follows
+    SDPA only when it starts one.
+    """
+    follows = {BASELINE: lambda i: i % 4 != 2, OPTIMIZED: lambda i: i % 4 == 3}
+    return {m: [(x, follows[m](i)) for i, x in enumerate(methods[m]["samples_ms"])] for m in follows}
+
+
+def test_statements_about_the_sampling_order(supported, readme):
+    page = (REPO / "docs" / "performance.md").read_text(encoding="utf-8")
+    best = (4096, 128, 4, True)
+    split = after_sdpa(supported[best])
+    assert [sum(after for _, after in split[m]) for m in (BASELINE, OPTIMIZED)] == [23, 7]
+    assert "23 of 30 samples" in page and "7 of 30" in page and "7 of 30" in readme
+
+    def gain(config, wanted):
+        found = after_sdpa(supported[config])
+        return statistics.median(x for x, a in found[BASELINE] if a == wanted) / statistics.median(
+            x for x, a in found[OPTIMIZED] if a == wanted
+        )
+
+    without, only = (statistics.median(gain(c, w) for c in supported if long(c)) for w in (False, True))
+    for text in (page, readme):
+        assert f"{without:.2f}x" == "2.02x" and "2.02x" in text
+        assert f"{only:.2f}x" == "1.82x" and "1.82x" in text
+        assert f"2.83x to {gain(best, True):.2f}x" in text
+    longer = []
+    for config, m in supported.items():
+        if (config[0], config[2]) == (4096, 4):
+            found = after_sdpa(m)[OPTIMIZED]
+            longer.append(statistics.median(x for x, a in found if a) / statistics.median(x for x, a in found if not a))
+    assert f"{min(longer):.2f} to {max(longer):.2f} times longer" in page
+
+
+def test_readme_statements_outside_the_tables(supported, readme):
+    assert readme.count("**2.05x**") == 2 and readme.count("285 passed, 0 failed, 157 skipped") == 2
+    wins = [c for c, m in supported.items() if m[OPTIMIZED]["median"] < m["explicit"]["median"]]
+    assert len(wins) == 7 and all(c[3] for c in wins) and "The seven it wins are all causal" in readme
+    extra = {
+        round((m[OPTIMIZED]["incremental_bytes"] - m["sdpa"]["incremental_bytes"]) / 2**20, 2)
+        for c, m in supported.items() if (c[0], c[2]) == (4096, 4)
+    }
+    assert extra == {0.25} and "The extra 0.25 MiB" in readme
+
+
+def test_slow_first_samples_of_the_diagnostic_are_explained(supported, diagnostic, readme):
+    note = (RESULTS / "t4-74d1111-triton3.2" / "README.md").read_text(encoding="utf-8")
+    for (n, *_), m in diagnostic.items():
+        assert {r["gpu_before"]["sm_clock_mhz"] for r in m.values()} == {585.0 if n == 2048 else 1590.0}
+        if n == 2048:
+            samples = m["sdpa"]["samples_ms"]
+            slow = [i for i, x in enumerate(samples) if x > 1.4 * m["sdpa"]["min_ms"]]
+            assert slow == list(range(len(slow))) and 4 <= len(slow) <= 13
+    for text in (readme, note):
+        assert "585 MHz" in text and "1590 MHz" in text and "first 4 to 13 samples" in text
+    clocks = [(m["sdpa"]["gpu_after"]["sm_clock_mhz"], supported[c]["sdpa"]["gpu_after"]["sm_clock_mhz"]) for c, m in diagnostic.items()]
+    drift = [m["sdpa"]["median"] / supported[c]["sdpa"]["median"] for c, m in diagnostic.items()]
+    assert sum(here < there for here, there in clocks) == 7
+    assert sum(d > there / here for d, (here, there) in zip(drift, clocks)) == 5
+    assert "in seven of the eight configurations, but in five of the eight SDPA slowed down by more" in readme
+
+
+def test_fa1_and_fa2_comparison_names_its_length():
+    first = by_config_sequential("t4-647a292")
+    difference = [abs(m["fa2_triton"] / m["fa1_triton"] - 1) for c, m in first.items() if c[0] == 4096]
+    assert max(difference) < 0.02
+    assert "At length 4096, FA1 and FA2 differed by less than 2%" in (REPO / "docs" / "performance.md").read_text(encoding="utf-8")
+
+
+def test_the_diagram_avoids_words_reserved_by_mermaid():
+    """GitHub shows an error instead of the diagram if a node is called `call`, `end` or similar."""
+    diagram = re.search(r"```mermaid\n(.*?)```", (REPO / "README.md").read_text(encoding="utf-8"), re.S).group(1)
+    nodes = set(re.findall(r"^\s*(\w+)(?=\[| -->)", diagram, re.M))
+    assert nodes and not nodes & {"call", "end", "click", "href", "style", "class", "graph", "subgraph", "default"}
 
 
 def test_only_the_verified_tiles_are_defaults_on_a_t4():

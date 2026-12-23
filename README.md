@@ -15,17 +15,17 @@ One Tesla T4 in one free Colab session: forward pass, float16, 4 heads, PyTorch 
 |---|---|---|
 | **Correctness** | GPU suite: 285 passed, 0 failed, 157 skipped | 133 of the skipped tests need bfloat16, which a T4 lacks. 24 need the C++ extension, which was built afterwards and tested separately |
 | **Speed-up** | **2.05x** median over 16 configurations of length 2048 and 4096 | Against this project's own first kernel, not PyTorch. The faster settings are opt-in |
-| **Memory** | Up to 99.2% less than explicit attention | The same saving as SDPA. Optimizing the kernel added no allocated memory |
-| **Against SDPA** | 7.3 to 8.9 times slower than SDPA at length 2048 and 4096 | [Mostly a compiler limit](docs/performance.md), which an [experiment with an older Triton](#experiment-the-same-kernel-with-triton-32) explores |
+| **Memory** | Up to 99.2% less than explicit attention, the same saving as SDPA | *Explicit* means `softmax(q @ k.T) @ v` written in PyTorch, which stores the whole score matrix. This saves memory, not time: the kernel is usually slower than explicit attention too |
+| **Against SDPA** | 7.3 to 8.9 times slower than SDPA at length 2048 and 4096 | Mostly a compiler limit. The likely main reason is that Triton 3.8 does not use this GPU's tensor cores, its matrix-multiply units. See the [analysis](docs/performance.md) and an [experiment with an older Triton](#experiment-the-same-kernel-with-triton-32) |
 
-Every number in this README is recomputed from the committed raw samples by [a test](tests/cpu/test_committed_results.py). Raw data: [docs/results/t4-74d1111](docs/results/t4-74d1111).
+The result tables and the main figures in this README are recomputed from the committed raw data by [a test](tests/cpu/test_committed_results.py). Raw data: [docs/results/t4-74d1111](docs/results/t4-74d1111).
 
 ## Architecture
 
 ```mermaid
 flowchart TB
-    call["flash_attention(q, k, v, variant, causal, backend, tile)"]
-    call --> api["api.py<br/>check shapes, dtypes and tiles"]
+    entry["flash_attention(q, k, v, variant, causal, backend, tile)"]
+    entry --> api["api.py<br/>check shapes, dtypes and tiles"]
     api --> select["backends.py<br/>choose a backend and record why"]
     select -->|"NVIDIA GPU, no gradients"| triton["Triton: one fused GPU kernel per call"]
     select -->|"CPU, Apple GPU, or gradients needed"| torch["PyTorch: tiled loop, forward and backward"]
@@ -100,10 +100,13 @@ Two kernel options came out of this, both off by default. `chunk` splits `q @ k.
 | 128 | causal | `TileSpec(32, 32, num_warps=4, chunk=8, widen=True)` |
 
 ```python
+import torch
 from flashattention_lab import flash_attention
 from flashattention_lab.common.spec import TileSpec
 
-fast = TileSpec(128, 16, num_warps=4, chunk=8, widen=True)   # head dimension 64, on a T4
+# Needs an NVIDIA GPU. This setting was measured on a T4 in float16 at head dimension 64.
+q = k = v = torch.randn(4, 4, 4096, 64, device="cuda", dtype=torch.float16)
+fast = TileSpec(128, 16, num_warps=4, chunk=8, widen=True)
 out, lse = flash_attention(q, k, v, variant="fa1", backend="triton", tile=fast)
 ```
 
@@ -137,7 +140,7 @@ Memory allocated by one forward call at length 4096, batch 4, full attention:
 | 64 | 1032 MiB | 8.00 MiB | 8.25 MiB | 8.25 MiB |
 | 128 | 1040 MiB | 16.00 MiB | 16.25 MiB | 16.25 MiB |
 
-The extra 0.25 MiB is the log-sum-exp, which only the Triton kernels return.
+The extra 0.25 MiB is the log-sum-exp, which only the Triton kernels return. Optimizing the kernel added no allocated memory in any configuration.
 
 ### Trade-offs
 
@@ -154,14 +157,14 @@ The extra 0.25 MiB is the log-sum-exp, which only the Triton kernels return.
 
 - **The kernel saves memory, not time, against explicit attention.** With optimized settings it is still slower than explicit attention in 33 of 40 configurations. The seven it wins are all causal.
 - **The default is the slower setting.** Without `tile=`, the kernel is 6.2 to 22.7 times slower than SDPA from length 1024 on.
-- **The maximum depends on the statistic.** 2.83x is a ratio of medians. In that configuration the optimized kernel was slower in the 7 of 30 samples that came directly after SDPA. By means it is 2.63x. The median over all 16 configurations changes little (2.02x by means).
+- **The maximum depends on the statistic.** 2.83x is a ratio of medians. By means it is 2.63x. The order of the methods matters too: the optimized kernel came directly after SDPA in only 7 of 30 samples, and was slower in those, while the baseline did so in 23. Comparing only samples taken after SDPA, the best configuration drops from 2.83x to 2.06x and the median over all 16 to 1.82x. Without those samples, the median is 2.02x.
 - **The settings were chosen on part of the test set:** length 4096 and batch 4, which is 4 of the 16 configurations. They were then timed again.
 
 ## Experiment: the same kernel with Triton 3.2
 
 > **This is a diagnostic, not a supported setup.** This project needs Triton 3.8 or later. The experiment covers 8 configurations in one session on one T4, and does not show that this kernel is faster than PyTorch in general.
 
-Triton 3.3 and later no longer use a T4's tensor cores. Triton 3.2 still did, so the same source was compiled with both. With the same tiles, the baseline kernel ran **7.7 to 9.5 times faster** when Triton 3.2 compiled it. The compiler version, not the algorithm, accounts for most of the distance to SDPA. (This one figure compares two sessions a few minutes apart, between which the PyTorch methods changed by at most 1.43 times.)
+NVIDIA [rates a T4](https://nvidia.com/content/dam/en-zz/Solutions/Data-Center/tesla-t4/t4-tensor-core-datasheet.pdf) at 8.1 TFLOP/s in float32, and at 65 in mixed precision with its tensor cores. Triton 3.3 and later no longer use them on this GPU. Triton 3.2 still did, so the same source was compiled with both. With the same tiles, the baseline kernel ran **7.7 to 9.5 times faster** when Triton 3.2 compiled it. The compiler version, not the algorithm, accounts for most of the distance to SDPA. (This one figure compares two sessions a few minutes apart, between which the PyTorch methods changed by at most 1.43 times.)
 
 Median of 30 samples in ms, float16, batch size 4. Here *optimized* means different tile and warp counts only; `chunk` and `widen` are off.
 
@@ -178,11 +181,14 @@ Median of 30 samples in ms, float16, batch size 4. Here *optimized* means differ
 
 ![All 30 latency samples of the baseline kernel, the optimized kernel and SDPA for eight configurations, relative to the SDPA median.](docs/results/t4-74d1111-triton3.2/samples_fp16.png)
 
+In the rows of length 2048, the separate group on the right is almost entirely the first 4 to 13 samples of each method. They were 1.7 to 1.9 times slower for all three. The GPU's clock read 585 MHz just before those four configurations and 1590 MHz before the others, so it was probably still speeding up. The medians fall in the faster group.
+
 **What this shows.** Sampled in turn in one session, the optimized kernel had a lower median than SDPA in all 8 configurations, by 1.05x to 1.37x.
 
 **What it does not show:**
 
-- **It is not a general win over SDPA.** SDPA itself ran 1.11 to 1.43 times slower in this session than in the Triton 3.8 session a few minutes earlier, probably because the GPU ran at a lower clock near its power limit. Against those earlier SDPA times the kernel would win only 3 of 8. Neither session settles which is faster at a fixed clock.
+- **It is not a general win over SDPA.** SDPA itself ran 1.11 to 1.43 times slower in this session than in the Triton 3.8 session a few minutes earlier. The cause was not recorded. The clock read after sampling was lower in seven of the eight configurations, but in five of the eight SDPA slowed down by more than the clock did. Against those earlier SDPA times the kernel would win only 3 of 8. Neither session settles which is faster at a fixed clock.
+- **The kernel was tuned for this test, and SDPA was not.** Its settings were picked in the same session at length 4096 and batch 4, which is 4 of these 8 configurations, and then timed again.
 - **SDPA was not at its best on this card.** On a T4 it uses its memory-efficient kernel. Its FlashAttention kernel needs a newer GPU.
 - **Correctness was checked less widely.** The benchmark compared every kernel with float64 attention before timing it, but the GPU test suite was not run with Triton 3.2.
 - **Other cases were not measured:** batch size 1, shorter sequences, other dtypes and other GPUs.
@@ -237,7 +243,7 @@ experimental/            unmaintained notebook export, not part of the package
 
 ## Reproduce
 
-**On a free GPU:** open the [notebook in Colab](https://colab.research.google.com/github/eunsolch/FlashAttention-pytorch/blob/main/notebooks/flashattention_colab.ipynb), choose *Runtime > Change runtime type > T4 GPU*, then *Runtime > Run all*. It tests the kernels first, then tunes, benchmarks and downloads a zip with every result. To repeat the published run exactly, follow the [notes beside the data](docs/results/t4-74d1111).
+**On a free GPU:** open the [notebook in Colab](https://colab.research.google.com/github/eunsolch/FlashAttention-pytorch/blob/main/notebooks/flashattention_colab.ipynb), choose *Runtime > Change runtime type > T4 GPU*, then *Runtime > Run all*. It tests the kernels first, then tunes, benchmarks and downloads a zip with every result. To run the measured commit again, follow the [notes beside the data](docs/results/t4-74d1111). Timings, and settings that were nearly tied, can differ.
 
 **Tests:**
 
@@ -267,7 +273,7 @@ How the runner measures:
 
 ## Limitations
 
-- **One GPU, one session.** The final numbers come from a single Tesla T4. Between the two sessions on record, the same SDPA call differed by up to 1.6 times at length 2048 and more. Speed-ups are therefore quoted within one session only.
+- **One GPU, one session.** The final numbers come from a single Tesla T4. Between the first run and the final run, the same SDPA call differed by up to 1.6 times at length 2048 and more. Speed-ups are therefore quoted within one session, with one declared exception: the effect of the Triton version.
 - **Not run:** GPUs with compute capability 8.0 or later (Ampere and newer), and bfloat16. The kernels only compile for them. Triton officially supports 8.0 and later; a T4 is 7.5.
 - **Forward only.** The Triton backend has no gradients. Under `backend="auto"`, inputs that need gradients use PyTorch instead.
 - **Head dimensions** for Triton: 16, 32, 64, 128 or 256 (up to 128 for the experimental backward kernel).
