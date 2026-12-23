@@ -101,8 +101,14 @@ def _kernel_limits(*, dtype, head_dim, needs_grad, fp8, tile, on_gpu) -> str | N
         return "the Triton backend is forward-only; use backend='torch', detach the inputs, or torch.no_grad()"
     if head_dim not in TRITON_HEAD_DIMS:
         return f"head dimension {head_dim} is not supported; Triton needs one of {', '.join(map(str, TRITON_HEAD_DIMS))}"
-    if tile is not None and any(size < 16 or not _is_power_of_two(size) for size in tile):
-        return f"tile {tile} is not supported; Triton needs a power of two of at least 16"
+    if tile is not None:
+        if any(size < 16 or not _is_power_of_two(size) for size in (tile.br, tile.bc)):
+            return f"tile {tile.br}x{tile.bc} is not supported; Triton needs a power of two of at least 16"
+        if not _is_power_of_two(tile.num_warps) or tile.num_warps > 32:
+            return f"{tile.num_warps} warps are not supported; Triton needs a power of two up to 32"
+        smallest = 8 if tile.widen or dtype == torch.float32 else 16  # Triton's limit for tl.dot
+        if tile.chunk and not (_is_power_of_two(tile.chunk) and smallest <= tile.chunk <= head_dim):
+            return f"chunk {tile.chunk} is not supported; it must be a power of two from {smallest} to {head_dim}"
     if dtype == torch.bfloat16 and not on_gpu:
         return "the Triton interpreter has no bfloat16"
     if dtype == torch.bfloat16 and not _native_bf16():

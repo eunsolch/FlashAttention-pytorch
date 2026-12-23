@@ -27,6 +27,9 @@ class AttentionInfo:
     bc: int
     precision: str  # "native" or "simulated-e4m3"
     fallback_reason: str | None  # why "auto" did not use Triton
+    num_warps: int = 0  # Triton only, like the next two
+    chunk: int = 0
+    widen: bool = False
 
 
 def _validate(q, k, v):
@@ -57,24 +60,27 @@ def _validate_scale(softmax_scale, head_dim) -> float:
     return softmax_scale
 
 
-def _validate_tile(tile) -> tuple[int, int] | None:
+def _validate_tile(tile, head_dim) -> TileSpec | None:
     if tile is None:
         return None
+    if isinstance(tile, TileSpec):
+        _validate_tile((tile.br, tile.bc), head_dim)
+        return tile
     try:
         br, bc = (operator.index(size) for size in tile)
     except (TypeError, ValueError):
         br = bc = 0
     if br <= 0 or bc <= 0:
         raise ValueError(f"tile must be two positive integers (br, bc), got {tile!r}")
-    return br, bc
+    return triton_spec(br, bc, head_dim)
 
 
 def _tiles(q, tile, family) -> TileSpec:
     head_dim = q.shape[-1]
-    if family != "triton":
-        return pick_tiles(head_dim) if tile is None else TileSpec(*tile)
     if tile is not None:
-        return triton_spec(*tile, head_dim)
+        return tile
+    if family != "triton":
+        return pick_tiles(head_dim)
     return pick_triton_tiles(head_dim, q.dtype, torch.cuda.get_device_capability(q.device) if q.is_cuda else None)
 
 
@@ -101,7 +107,8 @@ def flash_attention(
         backend: ``"auto"``, ``"torch"``, ``"triton"``, ``"triton-interpreter"`` or ``"aten"``.
         fp8: FA3 only. Simulate E4M3 inputs, which makes the result approximate. The Hadamard
             rotation is applied when ``d`` is a power of two; otherwise only block scaling is.
-        tile: ``(br, bc)`` to override the default tile sizes, which depend on the backend.
+        tile: ``(br, bc)`` to override the default tile sizes, which depend on the backend, or
+            a :class:`~flashattention_lab.common.spec.TileSpec` to set the Triton options too.
         return_info: also return an :class:`AttentionInfo`.
 
     Returns:
@@ -114,7 +121,7 @@ def flash_attention(
         raise ValueError("fp8 applies to variant='fa3' only")
     _validate(q, k, v)
     softmax_scale = _validate_scale(softmax_scale, q.shape[-1])
-    tile = _validate_tile(tile)
+    tile = _validate_tile(tile, q.shape[-1])
 
     needs_grad = torch.is_grad_enabled() and any(t.requires_grad for t in (q, k, v))
     # Triton compiles for and launches on PyTorch's current GPU, whatever GPU the inputs are
@@ -150,4 +157,7 @@ def flash_attention(
         bc=spec.bc,
         precision="simulated-e4m3" if fp8 else "native",
         fallback_reason=reason,
+        num_warps=spec.num_warps,
+        chunk=spec.chunk,
+        widen=spec.widen,
     )

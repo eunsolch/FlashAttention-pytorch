@@ -8,6 +8,7 @@ import torch
 import flashattention_lab.backends as backends
 from flashattention_lab import BackendUnavailableError, backend_status, flash_attention
 from flashattention_lab.backends import select_backend
+from flashattention_lab.common.spec import TileSpec
 from flashattention_lab.fa1.op import fa1_attention
 from flashattention_lab.fa2.op import fa2_attention
 from flashattention_lab.fa3.op import fa3_attention
@@ -121,7 +122,7 @@ def test_status_lists_every_backend_with_a_reason():
     assert all(s.available or s.reason for s in status.values())
 
 
-REQUEST = dict(variant="fa1", device_type="cuda", dtype=torch.float16, head_dim=64, needs_grad=False, fp8=False, tile=(128, 128))
+REQUEST = dict(variant="fa1", device_type="cuda", dtype=torch.float16, head_dim=64, needs_grad=False, fp8=False, tile=TileSpec(128, 128))
 
 
 @pytest.fixture
@@ -142,7 +143,7 @@ def test_auto_prefers_triton_on_cuda(working_triton):
         ({"head_dim": 48}, "16, 32, 64, 128, 256"),
         ({"head_dim": 96}, "16, 32, 64, 128, 256"),
         ({"dtype": torch.bfloat16}, "bfloat16"),
-        ({"tile": (48, 64)}, "power of two"),
+        ({"tile": TileSpec(48, 64)}, "power of two"),
         ({"variant": "fa3", "fp8": True}, "FP8"),
     ],
     ids=["grad", "dim48", "dim96", "bf16", "tile", "fp8"],
@@ -246,3 +247,39 @@ def test_environment_report_leaves_out_loader_paths(monkeypatch):
     q = torch.zeros(1, 16, 32)
     with pytest.raises(BackendUnavailableError, match="symbol not found"):
         flash_attention(q, q, q, backend="aten")
+
+
+def test_tile_spec_sets_warps_and_options():
+    from flashattention_lab.common.spec import TileSpec
+
+    q = torch.zeros(1, 16, 32)
+    info = flash_attention(q, q, q, tile=TileSpec(8, 4, 2), return_info=True)[2]
+    assert (info.br, info.bc, info.num_warps) == (8, 4, 2)
+
+
+@pytest.mark.parametrize(
+    "options,reason",
+    [
+        (dict(num_warps=3), "warps"),
+        (dict(chunk=24), "chunk"),
+        (dict(chunk=128), "chunk"),
+        (dict(chunk=8, widen=False), "chunk"),
+    ],
+    ids=["warps", "not-a-divisor", "larger-than-head", "too-small-for-16-bit"],
+)
+def test_impossible_triton_specs_are_explained(working_triton, options, reason):
+    from flashattention_lab.common.spec import TileSpec
+
+    with pytest.raises(BackendUnavailableError, match=reason):
+        select_backend("triton", **{**REQUEST, "tile": TileSpec(64, 64, **options)})
+
+
+def test_default_triton_tiles_are_still_the_verified_ones():
+    """Defaults change only after a GPU run has confirmed something better."""
+    from flashattention_lab.common.spec import BASELINE_TILES, pick_triton_tiles
+
+    for head_dim, spec in BASELINE_TILES.items():
+        assert pick_triton_tiles(head_dim, torch.float16, (7, 5)) == spec
+        assert spec.chunk == 0 and not spec.widen
+    assert (BASELINE_TILES[64].br, BASELINE_TILES[64].bc, BASELINE_TILES[64].num_warps) == (64, 64, 8)
+    assert (BASELINE_TILES[128].br, BASELINE_TILES[128].bc, BASELINE_TILES[128].num_warps) == (32, 32, 8)

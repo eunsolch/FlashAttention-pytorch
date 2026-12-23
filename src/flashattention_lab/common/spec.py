@@ -8,7 +8,14 @@ import torch
 class TileSpec:
     br: int
     bc: int
-    num_warps: int = 4  # Triton only
+    # The rest applies to Triton only. See docs/performance.md for what they do and why.
+    num_warps: int = 4
+    chunk: int = 0  # split q @ k.T into pieces this wide along the head dimension; 0 is off
+    widen: bool = False  # turn 16-bit inputs into float32 before the products
+
+    def __str__(self) -> str:
+        options = (f"-c{self.chunk}" if self.chunk else "") + ("-f32" if self.widen else "")
+        return f"{self.br}x{self.bc}-w{self.num_warps}{options}"
 
 
 def pick_tiles(head_dim: int) -> TileSpec:
@@ -36,3 +43,35 @@ def pick_triton_tiles(head_dim: int, dtype: torch.dtype, capability: tuple[int, 
 
 def triton_spec(br: int, bc: int, head_dim: int) -> TileSpec:
     return TileSpec(br=br, bc=bc, num_warps=8 if br * head_dim >= 4096 else 4)
+
+
+# What the verified Tesla T4 results in docs/results/t4-647a292 were measured with.
+BASELINE_TILES = {64: TileSpec(64, 64, 8), 128: TileSpec(32, 32, 8)}
+
+# Settings worth timing where Triton has no tensor-core path, chosen from the compiler
+# report in docs/performance: none spills registers, and most let several blocks share one
+# SM. None of them is a default until a GPU run shows that it is faster.
+CANDIDATE_TILES = {
+    64: [
+        TileSpec(64, 64, 8, widen=True),
+        TileSpec(64, 32, 4, chunk=8, widen=True),
+        TileSpec(64, 16, 4, widen=True),
+        TileSpec(128, 32, 8, chunk=8, widen=True),
+        TileSpec(128, 16, 4, chunk=8, widen=True),
+        TileSpec(64, 16, 2, chunk=8, widen=True),
+    ],
+    128: [
+        TileSpec(32, 32, 8, widen=True),
+        TileSpec(32, 32, 4, chunk=8, widen=True),
+        TileSpec(64, 16, 4, chunk=8, widen=True),
+        TileSpec(64, 32, 8, chunk=8, widen=True),
+        TileSpec(32, 16, 4, widen=True),
+        TileSpec(32, 16, 2, chunk=8, widen=True),
+    ],
+}
+
+# The same question where 16-bit products do use tensor cores. Widening would turn them off.
+TENSOR_CORE_CANDIDATES = {
+    64: [TileSpec(128, 128, 4), TileSpec(128, 64, 4), TileSpec(64, 128, 4)],
+    128: [TileSpec(128, 64, 8), TileSpec(64, 64, 4), TileSpec(64, 128, 4)],
+}

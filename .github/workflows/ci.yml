@@ -27,6 +27,8 @@ jobs:
           - { python: "3.13", torch: "2.16.0" }
     steps:
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0  # the verified baseline is read from history
       - uses: actions/setup-python@v7
         with:
           python-version: ${{ matrix.python }}
@@ -53,6 +55,8 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0  # the verified baseline is read from history
       - uses: actions/setup-python@v7
         with:
           python-version: "3.13"
@@ -80,6 +84,8 @@ jobs:
           - { triton: "3.9.0", torch: "2.16.0" }
     steps:
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0  # the verified baseline is read from history
       - uses: actions/setup-python@v7
         with:
           python-version: "3.13"

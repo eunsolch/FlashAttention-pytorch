@@ -7,6 +7,7 @@ import pytest
 import torch
 
 from flashattention_lab import flash_attention
+from flashattention_lab.common.spec import CANDIDATE_TILES, TileSpec
 from tests.inputs import make_qkv
 from tests.triton_cases import check_forward
 
@@ -70,3 +71,20 @@ def test_inputs_that_need_gradients_are_refused():
     q = torch.randn(1, 16, 32, requires_grad=True)
     with pytest.raises(RuntimeError, match="forward-only"):
         flash_attention(q, q, q, backend="triton-interpreter")
+
+
+@CAUSAL
+@DTYPE
+@pytest.mark.parametrize("head_dim,spec", [pytest.param(d, s, id=f"d{d}-{s}") for d, specs in CANDIDATE_TILES.items() for s in specs])
+def test_tuning_candidates_are_correct(head_dim, spec, dtype, causal):
+    for seq_len in (1, 33, 129):
+        check_forward((1, seq_len, head_dim), variant="fa1", dtype=dtype, causal=causal, tile=spec, **RUN)
+
+
+@CAUSAL
+def test_widening_and_chunking_do_not_change_float32_results(causal):
+    """For float32 inputs both options only reorganise the same multiply-adds."""
+    q, k, v = make_qkv((1, 65, 64))
+    plain, _ = flash_attention(q, k, v, causal=causal, tile=TileSpec(32, 32, 4), backend=RUN["backend"])
+    chunked, _ = flash_attention(q, k, v, causal=causal, tile=TileSpec(32, 32, 4, chunk=8, widen=True), backend=RUN["backend"])
+    torch.testing.assert_close(chunked, plain, rtol=1e-5, atol=1e-5)
