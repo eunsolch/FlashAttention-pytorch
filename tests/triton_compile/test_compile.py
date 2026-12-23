@@ -53,3 +53,25 @@ def test_forward_kernel_compiles_and_fits(head_dim, renorm, causal, dtype, capab
     print(f"sm_{capability} d={head_dim} {t} causal={causal} renorm={renorm}: shared={compiled.metadata.shared}")
     assert compiled.asm["ptx"]
     assert compiled.metadata.shared <= SHARED_MEMORY[capability]
+
+
+@pytest.mark.parametrize("capability", SHARED_MEMORY, ids=["T4-sm75", "Ampere-sm80"])
+@pytest.mark.parametrize("dtype", TYPE_NAMES, ids=str)
+@pytest.mark.parametrize("causal", [False, True], ids=["full", "causal"])
+@pytest.mark.parametrize("head_dim", [32, 64, 128])
+def test_backward_kernel_compiles_and_fits(head_dim, causal, dtype, capability):
+    if not supported(capability, dtype):
+        pytest.skip("bfloat16 needs compute capability 8.0")
+    from flashattention_lab.kernels.triton_bwd import attention_bwd_kernel, pick_backward_tiles
+
+    spec, t = pick_backward_tiles(head_dim), TYPE_NAMES[dtype]
+    compiled = compile_kernel(
+        attention_bwd_kernel,
+        capability,
+        pointers={**{name: f"*{t}" for name in ("Q", "K", "V", "DO", "DK", "DV")}, "LSE": "*fp32", "CORRECTION": "*fp32", "DQ": "*fp32"},
+        scalars={"softmax_scale": "fp32", "n_ctx": "i32"},
+        constexprs={"HEAD_DIM": head_dim, "BR": spec.br, "BC": spec.bc, "CAUSAL": causal},
+        num_warps=spec.num_warps,
+    )
+    assert compiled.asm["ptx"]
+    assert compiled.metadata.shared <= SHARED_MEMORY[capability]
