@@ -6,9 +6,9 @@
   ``torch.matmul``. That also writes the whole score matrix, which the Triton kernel never
   does, so its rate is a lower bound for the product by itself.
 - load: the reads the product kernel makes from GPU memory, without the multiplication, at
-  the largest benchmark size, where the keys do not fit in the GPU's cache. The rate counts
-  the bytes the kernel asks for.
-- launch: attention over 16 tokens, where almost nothing is computed.
+  the largest benchmark size. The rate counts the bytes the kernel asks for. Some come from
+  the GPU's cache, so it can exceed the memory bandwidth.
+- launch: attention over 16 tokens with the default settings, where almost nothing is computed.
 """
 from __future__ import annotations
 

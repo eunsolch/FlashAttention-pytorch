@@ -259,9 +259,10 @@ def summarize_samples(values: list[float], repeats: int) -> dict:
 def measure_interleaved(jobs: dict[str, Job], device, *, warmup, samples, max_seconds, min_sample_ms=2.0):
     """Time several calls in turn and return ``(results, failures)`` by name.
 
-    Every round takes one sample of each job, and the starting job rotates. A change in GPU
-    clock or temperature during the run therefore affects all of them, and does not look
-    like a difference between them.
+    Every round takes one sample of each job, and the starting job rotates. A slow change in
+    GPU clock or temperature therefore affects all of them. The cyclic order stays the same,
+    so each job mostly follows the same neighbour, and what that one does to the clock does
+    not average out.
 
     Short calls are repeated so that a sample lasts at least ``min_sample_ms``, which keeps
     timer and synchronisation overhead small. Sampling stops after ``max_seconds`` per job,
@@ -479,7 +480,7 @@ def write_comparison(rows: list[dict], path: Path) -> None:
         ]
         lines.append("| " + " | ".join(cells) + " |")
     if gains:
-        # Long sequences are what the kernel is for; short ones mostly time the launch.
+        # Long sequences are what the kernel is for. Short ones are in the table above, and can lose.
         shortest = min(2048, max(n for n, _ in gains))
         long = [gain for n, gain in gains if n >= shortest]
         lines += [

@@ -27,9 +27,9 @@ def pick_triton_tiles(head_dim: int, dtype: torch.dtype, capability: tuple[int, 
     """Tiles whose working set fits in one GPU thread block's shared memory.
 
     16-bit matmuls on compute capability 8.0 or later use tensor cores. Triton also fetches
-    key tiles ahead of time there, which needs room for several of them. It lowers every
-    other matmul to ordinary multiply-adds on float32 copies of the operands, and a T4 (7.5)
-    has only 64 KB per block, against at least 99 KB from 8.0 on. Sizes were chosen from the
+    key tiles ahead of time there, which needs room for several of them. Versions from 3.3 on
+    lower every other matmul to multiply-adds on float32 copies of the operands, and a T4
+    (7.5) has only 64 KB per block, against at least 99 KB from 8.0 on. Sizes were chosen from the
     compiler's reported usage and are checked by ``tests/triton_compile``. ``capability`` is
     None in the CPU interpreter.
     """
@@ -49,8 +49,8 @@ def triton_spec(br: int, bc: int, head_dim: int) -> TileSpec:
 BASELINE_TILES = {64: TileSpec(64, 64, 8), 128: TileSpec(32, 32, 8)}
 
 # Settings worth timing where Triton has no tensor-core path, chosen from the compiler
-# tables in docs/performance: none spills registers, and most let several blocks share one
-# SM. None of them is a default until a GPU run shows that it is faster.
+# tables in docs/performance. The best were 1.3 to 2.8 times faster on a T4 from length 2048
+# on, but some lose on short inputs, so none is a default. See docs/performance.md.
 CANDIDATE_TILES = {
     64: [
         TileSpec(64, 64, 8, widen=True),

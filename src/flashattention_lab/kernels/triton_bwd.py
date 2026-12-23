@@ -1,7 +1,7 @@
 """EXPERIMENTAL FlashAttention backward kernel.
 
-Checked in Triton's CPU interpreter only until the GPU suite has run. It is not connected
-to autograd; call ``fa1_backward_triton_experimental`` directly.
+Checked in Triton's CPU interpreter and on a Tesla T4, for correctness only. It is not
+connected to autograd; call ``fa1_backward_triton_experimental`` directly.
 """
 import torch
 import triton

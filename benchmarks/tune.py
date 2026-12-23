@@ -26,7 +26,8 @@ from . import bench_utils as bu
 
 MINIMUM_GAIN = 0.05
 # The size the README quotes. With less work the GPU's 40 SMs cannot be filled evenly, which
-# puts tall tiles at a disadvantage that disappears at the sizes that matter.
+# puts tall tiles at a disadvantage that disappears at the sizes that matter. So the chosen
+# setting can lose on short sequences.
 SEQ_LEN, BATCH = 4096, 4
 
 
