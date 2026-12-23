@@ -382,6 +382,29 @@ def test_tuning_keeps_the_baseline_unless_the_gain_is_clear(candidates, expected
     assert choose(timing(10.0), candidates) == expected
 
 
+def test_tuning_goes_on_where_the_baseline_cannot_launch(monkeypatch):
+    """The baseline's tiles at head dimension 128 are too big for some newer GPUs."""
+    from benchmarks import tune
+    from flashattention_lab.common.spec import pick_triton_tiles
+
+    dense = bu.METHODS["explicit"].prepare(TINY[0], "cpu")
+
+    def refuses(q, k, v, causal, scale):
+        raise NotImplementedError("needs too much shared memory")
+
+    fake_method(monkeypatch, "fa1_triton_baseline", refuses)
+    monkeypatch.setattr(bu, "tile_method", lambda spec: bu.Method(str(spec), lambda config, device: dense))
+    monkeypatch.setattr(tune, "collect_environment", lambda: {"triton": "3.8.0"})
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda: (8, 9))
+    monkeypatch.setattr(tune, "SEQ_LEN", 40)
+    monkeypatch.setattr(tune, "BATCH", 1)
+    lines = []
+    tiles, details = tune.tune(device="cpu", samples=3, max_seconds=1.0, log=lines.append)
+    assert tiles[128, "fp16", False] == pick_triton_tiles(128, torch.float16, (8, 9))
+    assert all("shared memory" in d["problems"]["baseline"] for d in details)
+    assert any("baseline did not run" in line for line in lines)
+
+
 def test_tuned_tiles_round_trip(tmp_path):
     from benchmarks.tune import load_tiles, save_tiles
     from flashattention_lab.common.spec import TileSpec
