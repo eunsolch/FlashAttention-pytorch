@@ -3,6 +3,7 @@ import pytest
 import torch
 
 from flashattention_lab import flash_attention
+from flashattention_lab.common.spec import CANDIDATE_TILES, TENSOR_CORE_CANDIDATES
 from tests.gpu.target import BACKEND, DEVICE
 from tests.inputs import DTYPES, HEAD_DIMS, SEQ_LENGTHS, make_qkv
 from tests.tolerances import assert_output_close, as_float64
@@ -103,3 +104,18 @@ def test_agrees_with_pytorch_sdpa():
     o, _ = flash_attention(q, k, v, causal=True, backend=BACKEND)
     expected = torch.nn.functional.scaled_dot_product_attention(q, k, v, is_causal=True)
     assert_output_close(o, as_float64(expected), torch.float32)
+
+
+def candidates():
+    """The settings the tuner may pick on this GPU."""
+    fast = torch.cuda.is_available() and torch.cuda.get_device_capability() >= (8, 0)
+    table = TENSOR_CORE_CANDIDATES if fast else CANDIDATE_TILES
+    return [pytest.param(d, s, id=f"d{d}-{s}") for d, specs in table.items() for s in specs]
+
+
+@CAUSAL
+@DTYPE
+@pytest.mark.parametrize("head_dim,spec", candidates())
+def test_tuning_candidates_are_correct(head_dim, spec, dtype, causal):
+    for seq_len in (33, 129, 300):
+        check_forward((1, 2, seq_len, head_dim), variant="fa1", dtype=dtype, causal=causal, tile=spec, **RUN)

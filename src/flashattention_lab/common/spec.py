@@ -72,6 +72,6 @@ CANDIDATE_TILES = {
 
 # The same question where 16-bit products do use tensor cores. Widening would turn them off.
 TENSOR_CORE_CANDIDATES = {
-    64: [TileSpec(128, 128, 4), TileSpec(128, 64, 4), TileSpec(64, 128, 4)],
-    128: [TileSpec(128, 64, 8), TileSpec(64, 64, 4), TileSpec(64, 128, 4)],
+    64: [TileSpec(64, 64, 4), TileSpec(128, 64, 4), TileSpec(64, 128, 4), TileSpec(128, 128, 4)],
+    128: [TileSpec(64, 32, 4), TileSpec(64, 64, 4), TileSpec(128, 64, 8)],
 }

@@ -70,6 +70,28 @@ jobs:
           FLASHATTENTION_REQUIRE_EXT: "1"
         run: python -m pytest -q tests/cpu/test_aten.py
 
+  triton-tensor-cores:
+    # A diagnostic, not a supported version: Triton 3.2 was the last release to use tensor
+    # cores on a T4. The same kernel source shows how much of the gap is the compiler's.
+    name: Triton 3.2.0 tensor cores on sm_75
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+      - name: Install
+        run: |
+          pip install --index-url https://download.pytorch.org/whl/cpu torch==2.14.1
+          pip install numpy pytest pytest-xdist triton==3.2.0
+      - name: Compile for sm_75 and look for tensor-core instructions
+        run: python -m pytest -q -n auto tests/triton_compile/test_report.py -k older
+      - name: Run the forward kernels in the interpreter
+        env:
+          TRITON_INTERPRET: "1"
+        run: python -m pytest -q tests/triton_interpreter/test_forward.py
+
   triton:
     # No GPU here: the kernels run in Triton's CPU interpreter, and are compiled for real
     # GPU targets without being executed. Neither is a GPU validation.

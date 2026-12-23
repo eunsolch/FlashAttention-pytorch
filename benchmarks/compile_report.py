@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import inspect
 import math
 import re
 import subprocess
@@ -37,7 +38,9 @@ def compile_kernel(kernel, capability, pointers, scalars, constexprs, num_warps)
 
     signature = {**pointers, **scalars, **{name: "constexpr" for name in constexprs}}
     assert set(signature) == set(kernel.arg_names)
-    source = ASTSource(fn=kernel, signature=signature, constexprs=constexprs)
+    # The argument was called "constants" up to Triton 3.2, which one diagnostic still uses.
+    name = "constexprs" if "constexprs" in inspect.signature(ASTSource).parameters else "constants"
+    source = ASTSource(fn=kernel, signature=signature, **{name: constexprs})
     return triton.compile(source, target=GPUTarget("cuda", capability, 32), options={"num_warps": num_warps})
 
 

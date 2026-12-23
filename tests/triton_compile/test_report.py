@@ -4,7 +4,7 @@ from importlib import metadata
 import pytest
 
 from benchmarks.compile_report import analyze
-from flashattention_lab.common.spec import BASELINE_TILES, CANDIDATE_TILES, TileSpec
+from flashattention_lab.common.spec import BASELINE_TILES, CANDIDATE_TILES, TENSOR_CORE_CANDIDATES, TileSpec
 
 TRITON = tuple(int(x) for x in metadata.version("triton").split(".")[:2]) if metadata.packages_distributions().get("triton") else (0, 0)
 CANDIDATES = [pytest.param(d, spec, id=f"d{d}-{spec}") for d, specs in CANDIDATE_TILES.items() for spec in specs]
@@ -41,3 +41,10 @@ def test_this_compiler_uses_tensor_cores_on_ampere_but_not_on_a_t4():
 def test_older_compiler_used_tensor_cores_on_a_t4():
     """The same kernel source. The difference is the compiler, not the GPU or the kernel."""
     assert analyze(64, TileSpec(64, 64, 4), capability=75)["mma"] > 0
+
+
+@pytest.mark.skipif(not (3, 0) <= TRITON < (3, 3), reason="only Triton 3.0 to 3.2 did this")
+@pytest.mark.parametrize("head_dim,spec", [pytest.param(d, s, id=f"d{d}-{s}") for d, specs in TENSOR_CORE_CANDIDATES.items() for s in specs])
+def test_older_compiler_tensor_core_candidates_fit_a_t4(head_dim, spec):
+    row = analyze(head_dim, spec, capability=75)
+    assert row["mma"] > 0 and row["fits"]

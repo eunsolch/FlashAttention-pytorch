@@ -15,7 +15,7 @@ import torch
 from benchmarks.baseline import BASELINE_COMMIT, load_baseline
 from benchmarks.compile_report import SHARED_MEMORY, TYPE_NAMES, compile_forward, compile_kernel
 from flashattention_lab.backends import TRITON_HEAD_DIMS
-from flashattention_lab.common.spec import BASELINE_TILES, TENSOR_CORE_CANDIDATES, pick_triton_tiles
+from flashattention_lab.common.spec import BASELINE_TILES, CANDIDATE_TILES, TENSOR_CORE_CANDIDATES, pick_triton_tiles
 
 def supported(capability, dtype):
     return dtype != torch.bfloat16 or capability >= 80
@@ -106,3 +106,22 @@ def test_default_settings_still_generate_the_verified_code(head_dim, dtype, caus
     )
     current = compile_forward(head_dim, spec, 75, dtype=dtype, causal=causal)
     assert instructions(current.asm["ptx"]) == instructions(verified.asm["ptx"])
+
+
+@pytest.mark.parametrize("multiply", [True, False], ids=["product", "load"])
+@pytest.mark.parametrize("head_dim,spec", [pytest.param(d, s, id=f"d{d}-{s}") for d, specs in CANDIDATE_TILES.items() for s in [BASELINE_TILES[d], *specs]])
+def test_micro_kernels_compile_and_fit(head_dim, spec, multiply):
+    from benchmarks.micro_kernels import score_sums_kernel
+
+    compiled = compile_kernel(
+        score_sums_kernel, 75,
+        pointers={"Q": "*fp16", "K": "*fp16", "OUT": "*fp32"},
+        scalars={"n_ctx": "i32"},
+        constexprs={
+            "HEAD_DIM": head_dim, "BR": spec.br, "BC": spec.bc, "CHUNK": spec.chunk, "WIDEN": spec.widen,
+            "MULTIPLY": multiply,
+        },
+        num_warps=spec.num_warps,
+    )
+    assert compiled.metadata.shared <= SHARED_MEMORY[75]
+    assert ("fma.rn.f32" in compiled.asm["ptx"]) == multiply
