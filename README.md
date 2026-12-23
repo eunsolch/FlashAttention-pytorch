@@ -1,161 +1,158 @@
-# FlashAttention: Fast and Memory-Efficient Exact Attention with IO-Awareness
+# FlashAttention Lab
 
-PyTorch implementation of the paper [FlashAttention: Fast and Memory-Efficient Exact Attention with IO-Awareness](https://arxiv.org/pdf/2205.14135). This paper presents **FlashAttention**, an IO-aware exact attention algorithm that restructures attention to minimize slow GPU memory (HBM/DRAM) accesses by tiling Q, K, V into blocks, performing attention inside fast on-chip SRAM, and recomputing small pieces when needed. The result is an attention implementation that is both faster in wall-clock time and more memory-efficient (linear in sequence length), without approximating the attention math.
+[![CI](https://github.com/eunsolch/FlashAttention-pytorch/actions/workflows/ci.yml/badge.svg)](https://github.com/eunsolch/FlashAttention-pytorch/actions/workflows/ci.yml)
+[![Open in Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/eunsolch/FlashAttention-pytorch/blob/verified-flashattention/notebooks/flashattention_colab.ipynb)
 
-## FlashAttention’s core ideas:
-- **IO-awareness & tiling:** split Q/K/V into tiles that fit in SRAM and stream them through nested loops so intermediate N×N attention matrices are never materialized in slow memory. This reduces HBM reads/writes compared to standard attention.
-- **Recomputation for backward pass:** store compact normalization factors during the forward pass and recompute necessary quantities on-chip for the backward pass, avoiding storing the full attention matrix.
-- **Kernel fusion & CUDA implementation:** fuse matmul → mask → stable softmax → dropout → matmul into a single CUDA kernel per tile to eliminate extra kernel launches and memory traffic; the authors provide a CUDA implementation and open-source code.
+Implementations of the FlashAttention algorithms, built to be checked rather than believed. The centre of the project is a fused **Triton GPU kernel for FlashAttention-1**. Around it are a readable PyTorch version, an optional C++ extension, an independent float64 reference, and a benchmark runner that refuses to time a kernel that gives a wrong answer.
 
-## Key theoretical claims:
-- **IO complexity and optimality:** the paper analyzes HBM IO and shows FlashAttention requires asymptotically fewer HBM accesses O(N² d² M⁻¹) and gives a lower bound demonstrating no exact attention algorithm can asymptotically beat their HBM access count across SRAM sizes. 
-- **Wall-clock speedups & quality:** FlashAttention yields large speedups in practice (examples include ~3× on GPT-2 for N=2K, 15% end-to-end training speedup on BERT-large, and multi× improvements on long-sequence benchmarks), enabling longer contexts that improve model quality (e.g., better perplexity and new capabilities on Path-X).
+This is a learning and engineering project. It is not a replacement for the [official FlashAttention library](https://github.com/Dao-AILab/flash-attention) or for PyTorch's `scaled_dot_product_attention`, and it does not claim to be faster than either.
 
-# Figure Analysis
-![figure1](assets/figure1.png)
-- FlashAttention idea: perform attention in tiles inside fast on-chip memory and fuse the attention pipeline to minimize memory traffic and kernel launches.
+## Status
 
-## 1) Memory hierarchy (left)
-- GPUs have a small, very high-bandwidth on-chip SRAM (shared memory / L1) and a larger, slower HBM; CPU DRAM is even larger but far lower bandwidth.  
-- FlashAttention minimizes transfers between HBM/DRAM and SRAM by performing as much work as possible inside SRAM, which is the key to reducing end-to-end latency.
+| Component | Forward | Backward | How far it has been checked |
+|---|---|---|---|
+| FA1, Triton | yes | experimental, not in autograd | CPU interpreter; compiles for sm_75 and sm_80; **not yet run on a GPU** |
+| FA2, Triton | yes | no | same |
+| FA3, Triton | same kernel as FA2 | no | same |
+| FA1, FA2, FA3, PyTorch | yes | yes | tested on CPU and Apple MPS |
+| FA3 with simulated FP8, PyTorch | yes | no | tested on CPU and Apple MPS |
+| FA1, FA2, FA3, C++/ATen | yes | yes | tested on CPU and Apple MPS |
 
----
+There is **no hand-written CUDA kernel** in this repository. The C++ extension is host code that calls ATen operations.
 
-## 2) Tiled attention algorithm (center)
-1. **Tile Q, K, V** — split queries (Q), keys (K), and values (V) into tiles sized to fit SRAM/shared memory.  
-2. **Copy Kᵀ tile to SRAM** — load a Kᵀ tile (or its transpose) into on-chip SRAM to reuse it across multiple Q tiles.  
-3. **Copy Q tile to SRAM** — load one Q tile into SRAM (inner loop) and stream across Kᵀ tiles (outer loop).  
-4. **Compute attention block in SRAM** — compute the small matrix multiply Q·Kᵀ for the current tile, apply masking, compute stable softmax, optionally apply dropout, and multiply by V — *all while keeping intermediate tensors in SRAM*.  
-5. **Accumulate and write outputs** — accumulate partial outputs for the Q tile and write the final `sm(QKᵀ)V` result back to HBM/DRAM when complete.  
-- The nested loops (outer over K/V tiles, inner over Q tiles) maximize data reuse and drastically reduce reads/writes to slow memory.
+| dtype | CPU | Apple MPS | Triton on NVIDIA |
+|---|---|---|---|
+| float32 | yes | yes | yes |
+| float16 | yes | yes | yes |
+| bfloat16 | yes | yes | compute capability 8.0 or later (not a T4) |
 
----
+Triton officially supports compute capability 8.0 and later. The free Colab tier usually provides a T4, which is 7.5: kernels are compiled for it without tensor cores, so expect low Triton performance there.
 
-## 3) Performance implication (right)
-- The PyTorch/naïve implementation performs many separate kernels (matmul, mask, softmax, dropout, another matmul), causing multiple HBM ↔ SRAM round trips per attention.  
-- FlashAttention fuses those operations into a single compute kernel per tile (matmul + mask + softmax + dropout + matmul), which reduces memory traffic and yields a large wall-clock speedup (shown as a small single bar for the fused kernel).
+## GPU results
 
-# Performance Analysis
-![figure2](assets/figure2.png)
-- This figure illustrates how FlashAttention achieves efficiency gains by reducing memory traffic, tuning block size, and exploiting sparsity, compared against standard attention implementations.
+**Not yet run.** No GPU timing, memory or speed-up figure appears in this repository until the Colab notebook has produced one. Numbers in [docs/paper_notes.md](docs/paper_notes.md) come from the original papers, not from this code.
 
-## 1) Comparison with Standard Attention (left)
-The table compares baseline attention with FlashAttention on three key metrics. Standard attention performs 66.6 GFLOPs, while FlashAttention executes slightly more operations (75.2 GFLOPs) due to recomputation, yet it drastically reduces HBM reads/writes from **40.3 GB down to 4.4 GB**. This sharp drop in off-chip memory traffic leads to large runtime improvements: the wall-clock time for FlashAttention is **7.3 ms**, nearly 6× faster than the 41.7 ms required for standard attention.
+## How it works
 
----
+Standard attention builds an `n x n` score matrix, writes it to GPU memory, and reads it back for the softmax and again for the product with `V`. For long sequences that traffic costs more than the arithmetic. FlashAttention computes the same result without ever storing the matrix.
 
-## 2) Effect of Block Size (center)
-FlashAttention’s IO savings depend on the chosen block size used for tiling. Smaller blocks cause more HBM transfers, but as the block size increases, HBM accesses fall rapidly and then flatten once the block fully utilizes SRAM. Correspondingly, runtime decreases and stabilizes beyond a block size of 256. This demonstrates that FlashAttention’s efficiency is strongly tied to block size tuning, where larger tiles maximize reuse in SRAM without exceeding on-chip limits.
+**Tiling.** Queries are split into tiles of `br` rows and keys into tiles of `bc` columns. One tile pair at a time fits in the GPU's fast on-chip memory.
 
----
+**Online softmax.** A softmax needs the maximum and the sum of a whole row, but a tile shows only part of it. Each row therefore keeps a running maximum `m`, a running sum `l` and a running output `o`. When a new tile raises the maximum, the old terms are rescaled:
 
-## 3) Sparsity Speedup (right)
-FlashAttention can also leverage structured sparsity for further acceleration. The figure shows forward+backward runtime as a function of non-zero blocks. Dense FlashAttention defines the upper bound runtime, while block-sparse FlashAttention yields substantial speedups as sparsity increases, scaling nearly linearly with the fraction of blocks pruned. This highlights that FlashAttention integrates naturally with block-sparse attention methods, combining IO-awareness with sparsity for even greater efficiency.
+```
+m' = max(m, max(scores))
+p  = exp(scores - m')
+l' = exp(m - m') * l + sum(p)
 
----
-
-## 4) Summary
-These results confirm that FlashAttention’s speedup does not come from reducing FLOPs but from **minimizing memory traffic**, effectively rebalancing the bottleneck from being IO-bound to compute-bound. With appropriate block sizing and optional block-sparsity, FlashAttention achieves substantial runtime reductions while retaining exact attention computation.
-
-# Runtime and Memory Usage
-![figure3](assets/figure3.png)
-- This figure compares FlashAttention with other attention implementations in terms of runtime (forward + backward) and memory footprint as sequence length increases.
-
-## 1) Runtime Scaling (left)
-The runtime graph shows how FlashAttention, block-sparse FlashAttention, PyTorch attention, Megatron attention, Linformer, and OpenAI Sparse Attention scale with sequence length. For short sequences, dense implementations such as PyTorch or Megatron attention appear competitive, but as sequence length grows the gap widens dramatically. FlashAttention exhibits much slower growth in runtime due to its IO-aware tiling strategy, while block-sparse FlashAttention improves further by skipping computations on pruned blocks. The plot highlights **crossover points** where FlashAttention becomes faster than other methods, especially at sequence lengths beyond 1K tokens, showing its practical advantage for long-context training and inference.
-
----
-
-## 2) Memory Footprint (right)
-The memory usage graph demonstrates the efficiency gains of FlashAttention. Standard PyTorch attention rapidly grows in memory cost, consuming **~20× more memory** than FlashAttention at moderate sequence lengths. Linformer attention grows more linearly but still uses about **2× more memory** than FlashAttention at 64K tokens. OpenAI Sparse Attention reduces some overhead but remains higher than FlashAttention at scale. By keeping all intermediate computations in SRAM and avoiding materialization of the full N×N attention matrix, FlashAttention achieves memory usage that scales nearly linearly with sequence length, enabling practical training at tens of thousands of tokens.
-
----
-
-## 3) Summary
-These results emphasize that FlashAttention outperforms traditional dense and approximate methods at longer sequence lengths. Its IO-awareness reduces runtime growth, while its memory efficiency enables contexts that would otherwise be infeasible on modern GPUs. Block-sparse FlashAttention extends these benefits further by combining exact tiling with sparsity, achieving even lower runtime without increasing memory footprint.
-
-# FlashAttention vs. Block-Sparse FlashAttention
-
-## FlashAttention
-FlashAttention is an **IO-aware exact attention algorithm**. It restructures attention into tiled computations that fit inside fast on-chip SRAM, fuses all operations (matmul, masking, softmax, dropout, and value matmul) into a single kernel, and only writes the final outputs back to GPU HBM. This eliminates the need to materialize the full N×N attention matrix, reduces HBM reads/writes by an order of magnitude, and achieves substantial speedups without approximating attention. Importantly, FlashAttention is still **dense** attention: it computes over all query–key pairs exactly.
-
-## Block-Sparse FlashAttention
-Block-sparse FlashAttention extends this idea by combining IO-awareness with **structured sparsity**. Instead of computing over every Q–K interaction, the attention matrix is partitioned into fixed-size blocks, and only a subset of blocks are retained as non-zero. The FlashAttention tiling and fused kernel design naturally align with this block structure, so the algorithm skips entire tiles when they are known to be zero. This reduces both computation and memory traffic proportionally to the sparsity pattern, while still benefiting from the efficient on-chip execution of FlashAttention.
-
-## Key Differences
-- **Computation:**  
-  - FlashAttention computes dense attention exactly over all tokens.  
-  - Block-sparse FlashAttention only computes a subset of attention blocks, reducing FLOPs and runtime.  
-
-- **Memory:**  
-  - FlashAttention reduces memory overhead to linear in sequence length but still processes all pairs.  
-  - Block-sparse FlashAttention further reduces memory by skipping storage of zeroed-out tiles.  
-
-- **Use case:**  
-  - FlashAttention is optimal when dense attention is required for full accuracy.  
-  - Block-sparse FlashAttention is useful when tasks or architectures allow structured sparsity (e.g., long-sequence transformers, local + global attention patterns), trading some generality for further efficiency.  
-
-## Summary
-FlashAttention and block-sparse FlashAttention share the same IO-aware, fused kernel foundation, but block-sparse FlashAttention layers sparsity on top of that design. This makes it even faster and more memory-efficient for very long sequences, while FlashAttention remains the drop-in exact dense attention replacement.
-
-## Configuration
-```python
-class GPT3Config:
-    def __init__(self):
-        # Model architecture
-        self.vocab_size = 50257     # Size of the GPT-3 tokenizer vocabulary
-        self.d_model = 768          # Model hidden dimension (GPT-3 175B uses 12288)
-        self.n_layers = 12          # Number of Transformer decoder layers (GPT-3 175B uses 96 layers)
-        self.n_heads = 12           # Number of attention heads per layer (GPT-3 175B uses 96 heads)
-        self.d_ff = 3072            # Feed-forward network hidden dimension (GPT-3 175B uses 49152)
-        self.dropout = 0.1          # Dropout rate (GPT-3 paper did not use dropout)
-        self.max_seq_len = 512      # Maximum sequence length (GPT-3 uses up to 2048 tokens)
-
-        # Optimization / hyperparameters
-        self.lr = 1e-4              # Learning rate for Adam optimizer
-        self.betas = (0.9, 0.95)    # Beta values for Adam optimizer
-        self.eps = 1e-8             # Epsilon for numerical stability in Adam optimizer
-        self.weight_decay = 0.0     # Weight decay for regularization
-        self.warmup_steps = 1000    # Number of steps to linearly warm up the LR
-        self.lr_decay = "cosine"    # Learning rate decay schedule after warmup
-
-        # FlashAttention / blocking
-        self.block_size = 128             # Block size used by block-sparse
-        self.use_flash_attention = True   # Flag to enable FlashAttention
-
-        # Model details
-        self.activation = "gelu"          # Activation function used in feed-forward layers
-        self.initializer_range = 0.02     # Stddev for weight initialization
-
-        # A100 optimization setup
-        self.gradient_accumulation_steps = 16  # Large batch simulation
-        self.mixed_precision = True            # FP16/BF16
-        self.compile_model = True              # torch.compile
-        self.device = 'cuda' if torch.cuda.is_available() else 'cpu'  # Automatically select GPU if available, else use CPU
-        self.epochs = 5                        # Number of epochs to train
+FlashAttention:    o' = (exp(m - m') * l * o + p @ v) / l'      divide after every tile
+FlashAttention-2:  o' =  exp(m - m') * o + p @ v                divide by l once, at the end
 ```
 
-## Experiment Note
-=========================================================================================
-======================================================================
-I was running the experiments on **Google Colab with an A100 GPU**,  
-but due to **limited computing units**, I was unable to provide the results at this time.
+The result is exact, and no exponent is ever positive, so large scores cannot overflow. The final `m + log(l)` is the row's log-sum-exp. With it the backward pass can rebuild any tile of attention weights, so nothing quadratic is saved.
 
-I plan to **re-run the experiments in the future** when units are available,
-and will update this repository with the **verification results** accordingly.
-=========================================================================================
-================================================================================
+[docs/design.md](docs/design.md) covers masking, precision, tile sizes and what is missing compared with the official kernels.
 
-# Additional Insights
+## Install
 
-## 1) IO Complexity Lower Bound & Optimality
-The paper doesn't just present FlashAttention’s improved I/O characteristics—it **proves** that under realistic GPU SRAM size assumptions, **no exact attention algorithm** can asymptotically reduce off-chip memory accesses (HBM reads/writes) beyond FlashAttention’s strategy. This lower bound establishes that FlashAttention is not just empirically efficient but **optimally memory-efficient** within the exact-attention regime.
+Python 3.11 or later and PyTorch 2.14 or later.
 
-## 2) Memory-Efficient Backward Pass via Recomputation
-FlashAttention avoids storing the entire softmax-backed intermediate attention matrix by saving compact normalization factors (like per-block max and sum) and RNG state (for dropout). These enable recomputing necessary values **on-chip** during the backward pass, trading additional compute for drastically reduced HBM storage and access. The backward pass thus remains memory-efficient while staying exact.
+```bash
+git clone https://github.com/eunsolch/FlashAttention-pytorch.git
+cd FlashAttention-pytorch
+pip install -e ".[test]"
+```
 
-## 3) Algorithmic Details: "Online" Softmax Decomposition
-To support tiling and streaming, FlashAttention applies the softmax in a blockwise, incremental (“online”) fashion. Each tile computes local statistics (max and sum of exp) which are combined across tiles to achieve correct softmax with numerical stability—without ever loading the full QKᵀ or attention matrix into memory.
+This needs no GPU, Triton, CUDA toolkit or compiler. On Linux with an NVIDIA GPU, PyTorch's CUDA wheels already install the matching Triton; otherwise use `pip install -e ".[triton]"`.
 
-## 4) Extensions: Block-Sparse FlashAttention
-The paper formalizes **block-sparse FlashAttention**, where a pre-defined block-sparsity is used to skip zero tiles entirely. This version offers IO complexity reduced by a factor proportional to the fraction of nonzero blocks, making it even faster and more memory-efficient when sparsity applies.
+**Optional C++ extension.** It is compiled against the PyTorch you already have, so build isolation must be off:
+
+```bash
+FLASHATTENTION_BUILD_EXT=1 pip install --no-build-isolation -e .
+```
+
+## Use
+
+```python
+import torch
+from flashattention_lab import backend_status, flash_attention
+
+q = k = v = torch.randn(1, 4, 1024, 64)          # (batch, heads, n, d) or (batch * heads, n, d)
+out, lse, info = flash_attention(q, k, v, variant="fa1", causal=True, return_info=True)
+
+print(info.backend, info.fallback_reason)         # what ran, and why it was not Triton
+print(backend_status())                           # every backend, with the reason if unavailable
+```
+
+`backend="auto"` uses Triton for CUDA tensors when the kernel supports the call, and PyTorch otherwise. It decides before running anything, so an error inside a kernel is always raised. Naming a backend that cannot run the call raises an error that says why.
+
+```
+src/flashattention_lab/
+  api.py, backends.py    validation, backend selection, reporting
+  common/                tiled algorithm in PyTorch, FP8 simulation, tile sizes, float64 reference
+  kernels/               Triton kernels (forward; experimental backward)
+  fa1/ fa2/ fa3/         thin wrappers that select a recurrence and a backend
+csrc/                    C++/ATen extension
+benchmarks/              benchmark runner and plots
+tests/                   cpu/  triton_interpreter/  triton_compile/  gpu/
+experimental/            unmaintained notebook export, not part of the package
+```
+
+## Verify
+
+```bash
+python -m pytest                                              # CPU, and MPS if available
+TRITON_INTERPRET=1 python -m pytest tests/triton_interpreter  # Linux, no GPU needed
+python -m pytest tests/triton_compile                         # Linux, no GPU needed
+python -m pytest tests/gpu                                    # NVIDIA GPU
+```
+
+Each level catches something different:
+
+| Suite | Shows | Does not show |
+|---|---|---|
+| `cpu` | The algorithm matches dense float64 attention, forward and backward | anything about GPU kernels |
+| `triton_interpreter` | The Triton source indexes, masks and accumulates correctly | that it compiles, or GPU behaviour |
+| `triton_compile` | Every shipped configuration compiles for T4 and Ampere and fits in shared memory | that results are right |
+| `gpu` | The compiled kernel is correct on a real GPU | speed |
+
+A skipped GPU test is not a pass. Tolerances come from the output dtype: `1e-5` for float32 and two machine epsilons for 16-bit types ([tests/tolerances.py](tests/tolerances.py)).
+
+## Benchmark
+
+```bash
+python -m benchmarks.run --matrix smoke --out benchmarks/results/smoke
+python -m benchmarks.run --matrix full  --out benchmarks/results/full --plots
+```
+
+On a GPU, use the [Colab notebook](notebooks/flashattention_colab.ipynb), which runs the GPU tests first.
+
+- **Compared:** explicit PyTorch attention, SDPA with its default kernel and with each kernel forced, and the Triton FA1 and FA2 kernels. All get the same tensors under `inference_mode`.
+- **Matrix:** sequence lengths 128 to 4096, head dimensions 64 and 128, batch sizes 1 and 4, 4 heads, float16 and bfloat16, with and without a causal mask.
+- **Correctness first:** a method is compared with a float64 reference before it is timed, and is dropped if it is wrong.
+- **Timing:** median and interquartile range of synchronised samples after warm-up. The first call, which includes compilation, is reported separately.
+- **Memory:** peak bytes from PyTorch's allocator. This is not memory traffic, which is what FlashAttention reduces and which this project does not measure.
+- **Record keeping:** the commit, GPU, driver and library versions are saved. Unsupported, out-of-memory, incorrect and failed configurations are kept as rows. Interrupted runs resume.
+
+The Triton kernels also return the log-sum-exp, which the other methods do not compute.
+
+## Limitations
+
+- The Triton kernels have not run on a GPU yet.
+- The Triton backend is forward-only. Under `backend="auto"`, inputs that need gradients use PyTorch instead.
+- Head dimensions for Triton: 16, 32, 64, 128 or 256.
+- `q`, `k` and `v` must have the same shape. There is no dropout, padding mask or KV cache.
+- The PyTorch and C++ versions show the algorithm. They launch many small operations per tile and are not meant to be fast.
+- FP8 is simulated: inputs are rounded to E4M3 and the computation runs in float32.
+- None of FlashAttention-3's Hopper features are implemented.
+
+**Historical note.** An earlier version of this README mentioned A100 experiments on Colab. No results, logs or settings from them were kept, so they cannot be reproduced and nothing here relies on them.
+
+## References
+
+- T. Dao, D. Y. Fu, S. Ermon, A. Rudra, C. Ré. [FlashAttention: Fast and Memory-Efficient Exact Attention with IO-Awareness](https://arxiv.org/abs/2205.14135). 2022.
+- T. Dao. [FlashAttention-2: Faster Attention with Better Parallelism and Work Partitioning](https://arxiv.org/abs/2307.08691). 2023.
+- J. Shah, G. Bikshandi, Y. Zhang, V. Thakkar, P. Ramani, T. Dao. [FlashAttention-3: Fast and Accurate Attention with Asynchrony and Low-precision](https://arxiv.org/abs/2407.08608). 2024.
+- [Official implementation](https://github.com/Dao-AILab/flash-attention) and [Triton](https://github.com/triton-lang/triton).
+
+The code is under the [MIT License](LICENSE). The paper figures in `assets/` belong to their authors and are not covered by it.

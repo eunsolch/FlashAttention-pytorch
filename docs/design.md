@@ -1,0 +1,75 @@
+# Design notes
+
+## FlashAttention-1 and FlashAttention-2
+
+Both papers compute the same function. In this repository they are one implementation with one flag, `renorm_each_block`, because that is the only algorithmic difference that is implemented.
+
+| | FlashAttention | FlashAttention-2 | Here |
+|---|---|---|---|
+| Running output | divided by the running sum after every key tile | divided once, after the last | both, selected by the flag |
+| Loop order | key tiles outside, query tiles inside | query tiles outside | query tiles outside, for both |
+| Saved for backward | row maximum and row sum | row log-sum-exp | row log-sum-exp, for both |
+| Parallel over sequence length | no | yes | yes, one work-group per query tile |
+| Splitting work between warps | by key | by query | left to the Triton compiler |
+
+The last three rows mean that the FA1 kernel here is FlashAttention's recurrence inside FlashAttention-2's loop structure. A benchmark of FA1 against FA2 in this repository measures the cost of the extra divisions and nothing else. It does not reproduce the speed-up reported in the FlashAttention-2 paper.
+
+One detail matters numerically. The FA1 update is written as `(e*l/l')*o + (p @ v)/l'` rather than `(e*l*o + p @ v)/l'`. They are equal on paper, but in the second form the numerator grows with the sequence length.
+
+## Masking
+
+- **Missing keys.** The last key tile usually extends past the sequence. Loading zeros there is not enough: a zero key scores 0, and `exp(0)` still takes a share of the softmax. Those scores are set to `-inf`.
+- **Missing queries.** Rows past the end are loaded as zeros and stay finite. Their results are never stored. Setting them to `-inf` as well would turn them into NaN.
+- **Causal tiles.** A tile needs masking when its last key is later than its first query. Testing where the tile's corner sits relative to the diagonal works only when query tiles are no taller than key tiles and line up with them.
+- **First tile.** Key 0 is visible to every query, so the running maximum is finite after the first tile. Later tiles that are fully masked then contribute exactly zero.
+- **Backward.** Missing keys need the mask there too. When all real scores are very negative, `exp(0 - lse)` overflows, and `inf * 0` puts NaN in the gradient.
+
+Triton has no `break` or `continue`. The causal early exit is therefore part of the loop bound.
+
+## Precision
+
+- Scores, the running statistics and the output accumulate in float32. The output is rounded once, to the input dtype.
+- 16-bit inputs are multiplied in their own dtype with float32 accumulation, so tensor cores can be used where the GPU has them.
+- For float32 inputs Triton's default is TF32, which keeps 10 fraction bits. The kernels request IEEE products instead.
+- Element offsets are 64-bit. In float16, 2^31 elements is only 4 GB.
+
+## Tile sizes
+
+16-bit products on compute capability 8.0 and later use tensor cores and need little shared memory. Triton lowers every other product to multiply-adds that keep whole operands in shared memory. A T4 has 64 KB of it per thread block.
+
+Shared memory reported by the compiler for the forward kernel (Triton 3.8.0):
+
+| Target | dtype | Head dim | 128x128 | 64x64 | 32x32 | Shipped |
+|---|---|---|---|---|---|---|
+| sm_75 | float16 | 64 | 96 KB, does not fit | 32 KB | 16 KB | 64x64 |
+| sm_75 | float32 | 64 | 128 KB, does not fit | 48 KB | 24 KB | 64x64 |
+| sm_75 | float16 | 128 | not measured | 64 KB | 32 KB | 32x32 |
+| sm_80 | float16 | 64 | 32 KB | 16 KB | not measured | 128x128 |
+
+`tests/triton_compile` compiles every shipped configuration and fails if one no longer fits. These sizes were chosen to fit. They have not been tuned for speed, which needs a GPU.
+
+## What the official kernels have and this does not
+
+**FlashAttention-2:** hand-written CUDA, explicit work partitioning between warps, multi-query attention, variable-length batches, and a tuned backward pass.
+
+**FlashAttention-3:** everything that depends on Hopper hardware.
+
+| Feature | Present? |
+|---|---|
+| Asynchronous copies with the Tensor Memory Accelerator (TMA) | no |
+| Asynchronous matrix products (WGMMA) | no |
+| Producer and consumer warp specialisation | no |
+| Pipelining of the softmax with the next product | no |
+| Native FP8 matrix products | no |
+| Random-sign Hadamard rotation and block scaling before quantisation | simulated, in PyTorch |
+
+The FA3 Triton backend is the FA2 kernel under another name, kept so that the three APIs match. The FP8 simulation rounds `q`, `k` and `v` to E4M3 with one scale per tile and then computes in float32. It shows the size of the rounding error. It is not faster and saves no memory.
+
+## Backends
+
+| Name | What it is |
+|---|---|
+| `triton` | One fused GPU kernel per call, compiled by Triton |
+| `triton-interpreter` | The same source run on the CPU by Triton, for tests |
+| `aten` | C++ that loops over tiles and calls ATen operations; no CUDA code |
+| `torch` | The same loop in Python |
