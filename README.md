@@ -1,7 +1,7 @@
 # FlashAttention Lab
 
 [![CI](https://github.com/eunsolch/FlashAttention-pytorch/actions/workflows/ci.yml/badge.svg)](https://github.com/eunsolch/FlashAttention-pytorch/actions/workflows/ci.yml)
-[![Open in Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/eunsolch/FlashAttention-pytorch/blob/verified-flashattention/notebooks/flashattention_colab.ipynb)
+[![Open in Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/eunsolch/FlashAttention-pytorch/blob/t4-performance/notebooks/flashattention_colab.ipynb)
 
 Implementations of the FlashAttention algorithms, built to be checked rather than believed. The centre of the project is a fused **Triton GPU kernel for FlashAttention-1**. Around it are a readable PyTorch version, an optional C++ extension, an independent float64 reference, and a benchmark runner that refuses to time a kernel that gives a wrong answer.
 
@@ -11,12 +11,13 @@ This is a learning and engineering project. It is not a replacement for the [off
 
 | Component | Forward | Backward | How far it has been checked |
 |---|---|---|---|
-| FA1, Triton | yes | experimental, not in autograd | CPU interpreter; compiles for sm_75 and sm_80; **not yet run on a GPU** |
-| FA2, Triton | yes | no | same |
-| FA3, Triton | same kernel as FA2 | no | same |
-| FA1, FA2, FA3, PyTorch | yes | yes | tested on CPU and Apple MPS |
+| FA1, Triton | yes | experimental, not in autograd | **verified on a Tesla T4** in float16 and float32 |
+| FA2, Triton | yes | no | verified on a Tesla T4 in float16 and float32 |
+| FA3, Triton | same kernel as FA2 | no | verified on a Tesla T4 in float16 and float32 |
+| FA1, Triton, optimized settings | yes | no | CPU interpreter; compiles for sm_75 and sm_80; **not yet timed on a GPU** |
+| FA1, FA2, FA3, PyTorch | yes | yes | tested on CPU, Apple MPS and a Tesla T4 |
 | FA3 with simulated FP8, PyTorch | yes | no | tested on CPU and Apple MPS |
-| FA1, FA2, FA3, C++/ATen | yes | yes | tested on CPU and Apple MPS |
+| FA1, FA2, FA3, C++/ATen | yes | yes | tested on CPU, Apple MPS and a Tesla T4 (FA1) |
 
 There is **no hand-written CUDA kernel** in this repository. The C++ extension is host code that calls ATen operations.
 
@@ -24,13 +25,35 @@ There is **no hand-written CUDA kernel** in this repository. The C++ extension i
 |---|---|---|---|
 | float32 | yes | yes | yes |
 | float16 | yes | yes | yes |
-| bfloat16 | yes | yes | compute capability 8.0 or later (not a T4) |
+| bfloat16 | yes | yes | compute capability 8.0 or later; not yet run on such a GPU |
 
-Triton officially supports compute capability 8.0 and later. The free Colab tier usually provides a T4, which is 7.5: kernels are compiled for it without tensor cores, so expect low Triton performance there.
+Triton officially supports compute capability 8.0 and later. The free Colab tier usually provides a T4, which is 7.5. The kernels are correct there, but Triton does not use the T4's tensor cores.
 
 ## GPU results
 
-**Not yet run.** No GPU timing, memory or speed-up figure appears in this repository until the Colab notebook has produced one. Numbers in [docs/paper_notes.md](docs/paper_notes.md) come from the original papers, not from this code.
+Measured on a Tesla T4 (PyTorch 2.14.1, Triton 3.8.0) at commit `647a292`. The GPU suite gave 249 passed, 0 failed and 113 skipped, 105 of those because the T4 has no bfloat16. Median forward latency in ms, float16, sequence length 4096, batch 4, 4 heads:
+
+| Head dim | Mask | Explicit PyTorch | PyTorch SDPA | Triton FA1 | Triton FA2 | FA1 against SDPA |
+|---|---|---|---|---|---|---|
+| 64 | full | 18.46 | **5.43** | 53.79 | 54.68 | 9.9x slower |
+| 64 | causal | 30.28 | **2.99** | 30.34 | 30.55 | 10.2x slower |
+| 128 | full | 20.76 | **11.01** | 180.29 | 178.76 | 16.4x slower |
+| 128 | causal | 33.24 | **6.17** | 91.47 | 90.88 | 14.8x slower |
+
+Memory allocated by one forward call, same configuration, full attention:
+
+| Head dim | Explicit PyTorch | PyTorch SDPA | Triton FA1 and FA2 |
+|---|---|---|---|
+| 64 | 1032 MiB | 8.00 MiB | 8.25 MiB |
+| 128 | 1040 MiB | 16.00 MiB | 16.25 MiB |
+
+**What this shows.** The kernel does what FlashAttention is meant to do for memory: it needs 125 times less than explicit attention at head dimension 64, and as little as SDPA. It is not fast on this GPU. **Use SDPA in practice.** The extra 0.25 MiB is the log-sum-exp, which only the Triton kernels return.
+
+![Forward latency against sequence length on a Tesla T4](docs/performance/baseline_latency_fp16.png)
+
+**Why it is slow, and what is being done.** SDPA reaches 12.7 TFLOP/s on this card and the Triton kernel 1.3 at best, so the GPU is not the limit. [docs/performance.md](docs/performance.md) traces the gap to the compiler, which no longer uses a T4's tensor cores, and to register spills and tile settings in this kernel. Settings that remove the spills are implemented and checked for correctness, but have not been timed yet, so they are not the default.
+
+Raw samples, environment and test report: [docs/results/t4-647a292](docs/results/t4-647a292). Numbers in [docs/paper_notes.md](docs/paper_notes.md) come from the original papers, not from this code.
 
 ## How it works
 
@@ -121,16 +144,19 @@ A skipped GPU test is not a pass. Tolerances come from the output dtype: `1e-5` 
 ## Benchmark
 
 ```bash
-python -m benchmarks.run --matrix smoke --out benchmarks/results/smoke
-python -m benchmarks.run --matrix full  --out benchmarks/results/full --plots
+python -m benchmarks.tune --out benchmarks/results/tune                    # pick tile settings on this GPU
+python -m benchmarks.run --matrix smoke --out benchmarks/results/smoke --tiles benchmarks/results/tune/tiles.json
+python -m benchmarks.run --matrix full  --out benchmarks/results/full  --tiles benchmarks/results/tune/tiles.json --plots
+python -m benchmarks.microbench --out benchmarks/results/micro             # where the time goes
+python -m benchmarks.compile_report --out benchmarks/results/compile       # generated code; needs Triton, not a GPU
 ```
 
 On a GPU, use the [Colab notebook](notebooks/flashattention_colab.ipynb), which runs the GPU tests first.
 
-- **Compared:** explicit PyTorch attention, SDPA with its default kernel and with the math, memory-efficient and flash kernels forced, and the Triton FA1 and FA2 kernels. All get the same tensors under `inference_mode`.
+- **Compared:** the Triton FA1 kernel as verified at `647a292`, read from Git history; the current kernel with tuned settings; explicit PyTorch attention; and SDPA. Forced SDPA kernels, FA2 and the block-wise versions can be added with `--methods`. All get the same tensors under `inference_mode`.
 - **Matrix:** sequence lengths 128 to 4096, head dimensions 64 and 128, batch sizes 1 and 4, 4 heads, float16 and bfloat16, with and without a causal mask.
 - **Correctness first:** a method is compared with a float64 reference before it is timed, and is dropped if it is wrong.
-- **Timing:** median and interquartile range of synchronised samples after warm-up. Compilation is timed separately, in the first call each kernel variant makes.
+- **Timing:** median and interquartile range of synchronised samples after warm-up. Methods are sampled in turn, so clock and temperature drift affect all of them. Compilation is timed separately, in the first call each kernel variant makes.
 - **Memory:** the allocator's peak during one call, in total and above what was allocated before it. This is not memory traffic, which is what FlashAttention reduces and which this project does not measure.
 - **Record keeping:** the commit, GPU, driver and library versions are saved. Unsupported, out-of-memory, incorrect and failed configurations are kept as rows. Interrupted runs resume.
 
@@ -138,7 +164,8 @@ The Triton kernels also return the log-sum-exp, which the other methods do not c
 
 ## Limitations
 
-- The Triton kernels have not run on a GPU yet.
+- On a Tesla T4 the Triton kernels are 6 to 19 times slower than SDPA for sequences of 1024 and more.
+- They have not been run on a GPU with compute capability 8.0 or later, or in bfloat16.
 - The Triton backend is forward-only. Under `backend="auto"`, inputs that need gradients use PyTorch instead.
 - Head dimensions for Triton: 16, 32, 64, 128 or 256 (up to 128 for the experimental backward kernel).
 - `q`, `k` and `v` must have the same shape. There is no dropout, padding mask or KV cache.
