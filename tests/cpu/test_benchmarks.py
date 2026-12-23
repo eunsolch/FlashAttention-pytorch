@@ -250,6 +250,36 @@ def test_plots_are_written_from_measured_rows_only(tmp_path):
     assert plotting.write_figures([record("explicit", 128, None, status="error")], tmp_path / "none") == []
 
 
+def test_speedups_use_only_pairs_that_were_sampled_together():
+    data = [record("fa1_triton_baseline", 512, 3.0), record("fa1_triton_opt", 512, 4.0)]
+    data += [record("fa1_triton_baseline", 2048, 10.0), record("fa1_triton_opt", 2048, 4.0)]
+    data += [record("fa1_triton_baseline", 128, 9.0), record("fa1_triton_opt", 128, 1.0, group="2")]
+    data += [record("fa1_triton_baseline", 1024, 9.0), record("fa1_triton_opt", 1024, None, status="error")]
+    data += [record("fa1_triton_baseline", 512, 8.0, batch=4), record("fa1_triton_opt", 512, 4.0, batch=4)]
+    panel = dict(dtype="fp16", head_dim=64, causal=False)
+    assert plotting.speedups(data, batch=1, **panel) == [(512, 0.75), (2048, 2.5)]
+    assert plotting.speedups(data, batch=4, **panel) == [(512, 2.0)]
+
+
+def test_sample_figure_shows_every_sample_relative_to_sdpa_in_the_same_group():
+    data = [record("sdpa", 512, 2.0), record("fa1_triton_opt", 512, 1.0), record("fa1_triton_baseline", 512, 9.0, group="2")]
+    data[0]["samples_ms"], data[1]["samples_ms"], data[2]["samples_ms"] = [2.0, 1.0, 8.0], [1.0, 1.0, 3.0], [9.0]
+    relative = plotting.relative_samples(data)
+    assert [(str(c), found) for c, found in relative] == [
+        ("n=512 d=64 b=1 h=4 fp16 full", {"sdpa": [1.0, 0.5, 4.0], "fa1_triton_opt": [0.5, 0.5, 1.5]})
+    ]
+
+
+def test_speedup_and_sample_figures_are_drawn_from_saved_results(tmp_path):
+    data = [record(m, n, ms) for n in (512, 2048) for m, ms in (("sdpa", 1.0), ("fa1_triton_baseline", 4.0), ("fa1_triton_opt", 2.0))]
+    for row in data:
+        row["samples_ms"] = [row["median_ms"]] * 3
+    (tmp_path / "results.jsonl").write_text("".join(json.dumps(row) + "\n" for row in data))
+    for figure in ("speedup", "samples"):
+        plotting.main([str(tmp_path), "--figure", figure, "--title", "Test"])
+        assert (tmp_path / f"{figure}_fp16.png").stat().st_size > 5000
+
+
 def test_results_from_two_gpus_are_refused(tmp_path):
     with pytest.raises(ValueError, match="more than one GPU"):
         plotting.write_figures([record("explicit", 128, 1.0), record("explicit", 512, 1.0, gpu="Other")], tmp_path)
