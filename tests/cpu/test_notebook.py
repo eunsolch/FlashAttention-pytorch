@@ -1,5 +1,6 @@
 """The Colab notebook is valid, thin, and stops politely without a GPU."""
 import ast
+import re
 from pathlib import Path
 
 import nbformat
@@ -39,6 +40,16 @@ def test_it_stops_with_instructions_when_there_is_no_gpu(notebook):
     exec(cells[0], namespace)
     with pytest.raises(SystemExit, match="Change runtime type"):
         exec(cells[1], namespace)
+
+
+def test_links_and_the_notebook_use_the_same_branch(notebook):
+    """A badge that opens one branch and a notebook that clones another would test the wrong code."""
+    link = r"colab\.research\.google\.com/github/eunsolch/FlashAttention-pytorch/blob/([^/]+)/notebooks/"
+    readme = (NOTEBOOK.parents[1] / "README.md").read_text(encoding="utf-8")
+    namespace = {}
+    exec(code_cells(notebook)[0], namespace)
+    found = re.findall(link, readme) + re.findall(link, notebook.cells[0].source)
+    assert len(found) == 3 and set(found) == {namespace["REF"]} == {"main"}
 
 
 def cell_with(notebook, text):
